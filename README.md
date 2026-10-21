@@ -1,3 +1,5 @@
+![AppDump Logo](AppDump.jpeg)
+
 # AppDump
 
 基于 [lara](https://github.com/rooootdev/lara)（DarkSword 内核漏洞工具箱）裁剪出的精简版，**只做一件事：砸壳 + 提取**。
@@ -15,9 +17,9 @@
 
 ### 砸壳流程
 
-1. 内核页点 **Run Exploit（运行漏洞利用）** → 进度 100%（对勾）
-2. 无 offset 时点 **Fetch Kernelcache（获取内核缓存）** 或设置里 Import
-3. 点 **Initialize System（初始化系统）** → VFS + SBX 变对勾
+1. 内核页点 **Run Exploit（运行漏洞利用**）→ 进度 100%（对勾）
+2. 无 offset 时点 **Fetch Kernelcache（获取内核缓存**）或设置里 Import
+3. 点 **Initialize System（初始化系统**）→ VFS + SBX 变对勾
 4. 切到 **App 解密** Tab → 刷新列表 → 点要砸的 App（自动拉起目标 App 再回来解密）
 5. 解压后的 IPA 落在本 App 的 `Documents/Decrypted`，可经分享保存到「文件」App
 
