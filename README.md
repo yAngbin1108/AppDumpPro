@@ -3,6 +3,7 @@
 # AppDump
 
 基于 [lara](https://github.com/rooootdev/lara)（DarkSword 内核漏洞工具箱）裁剪出的精简版，**只做一件事：砸壳 + 提取**。
+砸壳更快，稳定性更高
 
 原版功能庞杂（SpringBoard 定制、图标主题、字体覆盖、OTA、ScreenTime、RemoteCall 自定义等等），而本仓库只保留核心两件事：
 
