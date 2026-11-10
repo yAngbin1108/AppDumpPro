@@ -5,6 +5,8 @@
 
 **iOS 免越狱砸壳 · 自签提取 · IPA 管理**
 
+基于 lara（DarkSword 内核漏洞工具箱）裁剪重构，去掉全部与核心无关的功能，只专注三件事：砸壳、提取、管理。
+
 [![Build](https://github.com/yAngbin1108/AppDump-Decrypt-FairPlay-/actions/workflows/build.yml/badge.svg)](https://github.com/yAngbin1108/AppDump-Decrypt-FairPlay-/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/iOS-17.0%20~%2026.0.1-blue)
 ![Chip](https://img.shields.io/badge/A12–A18%20·%20M系列-green)
@@ -28,6 +30,13 @@
 | **修复写权限** | 「工具」→ 系统 → 修复写权限 | [blade](https://github.com/nssxhtq4qs-blip/blade) 的 `apfs_own` 方案 |
 | **内置文件管理器** | 「文件」 | lara 的 VFS namecache 浏览 |
 | **去除设备限制** | 「工具」 | 本仓库实现（改写 `MinimumOSVersion`） |
+
+📱 界面
+4 个 Tab：内核 · 解密 · 工具 · 文件（日志可在设置里切为第 5 个 Tab 或工具栏弹出）。
+•  全中文界面（含弹窗、文件管理器、设置项）
+•  Apple 风格深色渐变 + 毛玻璃卡片设计
+•  A–Z 字母索引条拖动跳转，搜索框常驻顶部不遮挡输入
+•  状态卡实时指引下一步操作（未跑漏洞利用 / 初始化中 / 失败重试）
 
 ## 各功能说明
 
