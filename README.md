@@ -5,8 +5,6 @@
 
 **iOS 免越狱砸壳 · 自签提取 · IPA 管理**
 
-基于 lara（DarkSword 内核漏洞工具箱）裁剪重构，去掉全部与核心无关的功能，只专注三件事：砸壳、提取、管理。
-
 [![Build](https://github.com/yAngbin1108/AppDump-Decrypt-FairPlay-/actions/workflows/build.yml/badge.svg)](https://github.com/yAngbin1108/AppDump-Decrypt-FairPlay-/actions/workflows/build.yml)
 ![Platform](https://img.shields.io/badge/iOS-17.0%20~%2026.0.1-blue)
 ![Chip](https://img.shields.io/badge/A12–A18%20·%20M系列-green)
@@ -28,15 +26,12 @@
 | **应用目录直达** | 点应用行 → 操作面板 | 参考 [blade](https://github.com/nssxhtq4qs-blip/blade) 的应用浏览设计 |
 | **进程管理** | 「工具」→ 系统 → 进程管理 | [blade](https://github.com/nssxhtq4qs-blip/blade) 的 `proclist` / `killproc` |
 | **修复写权限** | 「工具」→ 系统 → 修复写权限 | [blade](https://github.com/nssxhtq4qs-blip/blade) 的 `apfs_own` 方案 |
+| **应用降级** 🆕 | 「工具」→ 系统 → 应用降级 | 本仓库实现（SpringBoard 内驱动 StoreKitUI） |
+| **阻止更新** 🆕 | 「工具」→ 系统 → 阻止更新 | 本仓库实现（installd placeholder 标记） |
 | **内置文件管理器** | 「文件」 | lara 的 VFS namecache 浏览 |
 | **去除设备限制** | 「工具」 | 本仓库实现（改写 `MinimumOSVersion`） |
 
-📱 界面
-4 个 Tab：内核 · 解密 · 工具 · 文件（日志可在设置里切为第 5 个 Tab 或工具栏弹出）。
-•  全中文界面（含弹窗、文件管理器、设置项）
-•  Apple 风格深色渐变 + 毛玻璃卡片设计
-•  A–Z 字母索引条拖动跳转，搜索框常驻顶部不遮挡输入
-•  状态卡实时指引下一步操作（未跑漏洞利用 / 初始化中 / 失败重试）
+> 🆕 标记为本次新增功能。
 
 ## 各功能说明
 
@@ -93,7 +88,33 @@ AltStore / ESign / Feather / Sideloadly 安装的应用，Mach-O 里 `cryptid = 
 
 > 限制：这只让**文件可写**。修改 `.app` 内的 Mach-O 会破坏签名，AMFI 会拒绝加载——改数据文件、资源、plist 是安全的，别指望改过的可执行文件还能启动。
 
-## 使用流程
+### 应用降级 🆕
+
+把已安装的 App Store 应用回退到任意历史版本。
+
+**流程**：进入页面自动列出本机已安装应用 → 点击某个应用在该行下方展开版本列表 → 选择目标版本 → 确认后提交。
+
+**版本信息来自哪里**：通过 App Store 查询接口逐个国家/地区试查获得 trackId（一个应用可能只在部分区域上架），再拉取该应用的完整版本历史，包含版本号、内部版本 ID、发布日期与包大小。
+
+**降级如何生效**：在系统 SpringBoard 进程内驱动 StoreKitUI 的购买流程，用目标版本的 `appExtVrsId` 构造购买参数，让 App Store 下发该版本而非最新版。
+
+前提：
+
+- 当前 Apple ID 此前下载过该应用
+- 目标版本仍需在 App Store 侧可下载（过老的版本可能已被回收）
+- 苹果随时可能调整这一机制
+
+列表中标「App Store」的应用可降级；标「签名」的是侧载应用，没有 App Store 下载记录，无法降级。
+
+### 阻止更新 🆕
+
+让指定的应用不再出现在 App Store 的更新列表中，适合想长期停留在某个版本、又不想手动忽略更新的场景。
+
+**原理**：在应用目录下建立一个 `com.apple.mobileinstallation.placeholder` 占位目录并设为不可访问。安装服务会认为该应用「正在安装中」，从而跳过它的更新请求。支持批量勾选，也可随时解除。
+
+**首次使用会提示等待**：系统的安装服务 `installd` 平时处于休眠，需要去 App Store 点任意应用「获取」来唤醒它。按提示操作后回到本页面重试即可。
+
+
 
 ```text
 1. 「内核」→ 运行漏洞利用（进度 100%，状态变 ✓）
@@ -103,6 +124,8 @@ AltStore / ESign / Feather / Sideloadly 安装的应用，Mach-O 里 `cryptid = 
      • 橙色 Encrypted   → 砸壳
      • 绿色 Unencrypted → 提取
 5. 「App 解密」→ IPA 分段 → 分享或清理产物
+6. 「工具」→ 应用降级 → 选应用 → 选版本 → 降级
+7. 「工具」→ 阻止更新 → 勾选应用 → 阻止（首次需去 App Store 唤醒 installd）
 ```
 
 ## 支持范围
@@ -132,6 +155,8 @@ cd src && ./build.sh          # Release -> build/AppDump.ipa
 - 若砸出的 IPA 安装后闪退，先删除重装该应用再试
 - 首次使用建议先跑一次提取流程，确认沙盒逃逸可用后再砸壳
 - 「获取内核缓存」在 iOS 17.x 上走纯网络下载（ipsw.me + HTTP Range），不会触碰 vnode 重定向路径
+- 降级依赖 App Store 的版本下发机制，并非所有应用都可用；侧载应用没有 App Store 记录，无法降级
+- 阻止更新首次需唤醒 installd，按界面提示去 App Store 点一次「获取」即可
 
 ## 致谢与能力来源
 
@@ -143,7 +168,7 @@ cd src && ./build.sh          # Release -> build/AppDump.ipa
 | **[wh1te4ever/darksword-kexploit-fun](https://github.com/wh1te4ever/darksword-kexploit-fun)** | CVE-2024-44133 内核漏洞利用实现 |
 | **[nssxhtq4qs-blip/blade](https://github.com/nssxhtq4qs-blip/blade)** | 进程管理（`proclist` / `killproc`）、修复写权限（`apfs_own` 改写 fsnode 属主）、应用目录浏览交互、universal binary 按 `LC_UUID` 选择实际加载 slice 的修复、内核缓存网络直连与重定向下载 |
 
-本仓库在其之上完成的工作：自签应用免砸壳提取、IPA 管理器（多选 / 全选 / 清理 / 去重提示）、应用操作面板、去除设备限制、全中文化、Apple 风格界面重构、iOS 17.x 内核缓存获取的版本分流。
+本仓库在其之上完成的工作：自签应用免砸壳提取、IPA 管理器（多选 / 全选 / 清理 / 去重提示）、应用操作面板、**应用降级**、**阻止更新**、去除设备限制、全中文化、Apple 风格界面重构、iOS 17.x 内核缓存获取的版本分流。
 
 ## License
 
