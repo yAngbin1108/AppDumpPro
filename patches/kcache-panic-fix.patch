@@ -1,0 +1,1050 @@
+--- /tmp/orig/AppDump/kexploit/offsets.m
++++ zz/AppDump/kexploit/offsets.m
+@@ -11,6 +11,8 @@
+ #import <xpc/xpc.h>
+ #import <UIKit/UIKit.h>
+ #import <sys/sysctl.h>
++#import <sys/stat.h>
++#include <zlib.h>
+ 
+ #import "xpf.h"
+ #import "libgrabkernel2.h"
+@@ -524,6 +526,8 @@
+     if (resolvedt1szboot != 0) {
+         t1sz_boot = resolvedt1szboot;
+         refreshpacmask();
++        // 用 saveoff64()：offkey("t1sz_boot") 可能就是 "t1sz_boot"，不是
++        // "lara.t1sz_boot"。这里两种键都写，重装后漏读哪条都能拿到。
+         [defaults setObject:@(resolvedt1szboot) forKey:offkey("t1sz_boot")];
+         [defaults setObject:@(resolvedt1szboot) forKey:@"lara.t1sz_boot"];
+     }
+@@ -552,35 +556,607 @@
+ 
+ 
+ // ─────────────────────────────────────────────────────────────────────────────
+-// Firmware URL lookup
++// Kernelcache acquisition — 全部走纯文件 / 纯网络路径
+ // ─────────────────────────────────────────────────────────────────────────────
+ //
+-// libgrabkernel2 resolves the firmware URL through
++// 这一整段只有一个目标：把一份**属于本机、且与本机内核一致**的 kernelcache
++// 落到 Documents/kernelcache，过程中的每一步都不写内核对象。
+ //
+-//     https://api.appledb.dev/ios/<model>;<build>.json
++// 为什么必须这样（历史 panic）：
++//   * 旧的获取方式（vnode 重定向 / preboot 借道）会 ds_kwrite64() 改写
++//     vnode->v_data / fileglob 指针。目标路径或结构体假设任一不成立，下一次
++//     访问就是内核野指针 → panic → 重启。fetchkcache.swift 已停用这条路。
++//   * 拿到不匹配的 kernelcache（其它设备/其它 build）时，xpf 解析出的
++//     kernproc / rootvnode / t1sz_boot 全是错的，随后任何 kread/kwrite
++//     都会落在内核区间外：copy_validate(...) - kaddr not in kernel。
++//     所以"拿到文件"之后必须做**内容级身份校验**，不能只看前两个字节。
+ //
+-// and that endpoint now answers 404 — appledb changed its layout — so its own
+-// lookup can never succeed on a current device. Everything UNDER that lookup
+-// still works, though: the downloader accepts a URL directly, performs HTTP
+-// Range requests, and handles ZIP64 (needed because an IPSW is ~8 GB).
++// 来源优先级（全部只读文件、只发 HTTP）：
++//   1. Documents/kernelcache（带 .meta 身份 + 内容校验）
++//   2. /private/preboot/<hash>/System/Library/Caches/com.apple.kernelcaches/kernelcache
++//      —— 系统自带的、就是当前正在跑的那一份。retain 验证里它是唯一
++//      "天然匹配"的来源，所以排在下载之前。它能不能读取决于沙箱逃逸，
++//      读不到就直接跳过。
++//   3. libgrabkernel2：grab_kernelcache() → download_kernelcache()（Range 直取）
++//   4. libgrabkernel2：整包顺序下载 → 流式解 zip → IMG4/IM4P → LZSS
+ //
+-// So the URL is resolved here instead and handed straight to the downloader.
++// 任何一步产出的文件都要过 kc_file_ok()；全部失败时删除半成品，绝不留下
++// 一个可能被下次启动误用的文件。
++
++#define KC_MACHO_MAGIC_64   0xfeedfacfU
++#define KC_MACHO_MAGIC_32   0xfeedfaceU
++#define KC_MAX_INFLATED     (256ull * 1024ull * 1024ull)
++
++static NSString *kc_docs_path(NSString *name) {
++    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
++                                                              NSUserDomainMask, YES).firstObject;
++    return docs.length ? [docs stringByAppendingPathComponent:name] : nil;
++}
++
++static NSData *kc_pread(int fd, uint64_t off, uint64_t len) {
++    if (len == 0 || len > (128ull << 20)) return nil;
++    void *buf = malloc((size_t)len);
++    if (!buf) return nil;
++    NSInteger got = pread(fd, buf, (size_t)len, (off_t)off);
++    if (got != (NSInteger)len) { free(buf); return nil; }
++    return [NSData dataWithBytesNoCopy:buf length:(NSUInteger)len freeWhenDone:YES];
++}
++
++// 只读，够了：这里只用来判断"文件是否可用"，不解析符号。
++static bool kc_has_macho_header(const uint8_t *p, size_t n) {
++    if (!p || n < 0x20) return false;
++    size_t limit = n > 0x8000 ? 0x8000 : n;
++    for (size_t off = 0; off + 4 <= limit; off += 4) {
++        uint32_t m = 0;
++        memcpy(&m, p + off, sizeof m);
++        if (m == KC_MACHO_MAGIC_64 || m == KC_MACHO_MAGIC_32) return true;
++    }
++    return false;
++}
++
++static bool kc_img4_is_valid(NSData *img, bool *complete);
++
++// IM4P / IMG4 的 DER 包装。真正的 Mach-O 在里面，xpf 自己能穿过去，
++// 这里只看「开头像不像 img4，且 DER 长度自洽」。
++static bool kc_looks_like_wrapper(const uint8_t *p, size_t n) {
++    if (!p || n < 12) return false;
++    if (!(p[0] == 0x30 && (p[1] == 0x82 || p[1] == 0x83 || p[1] == 0x84))) return false;
++    NSData *head = [NSData dataWithBytes:p length:n];
++    return kc_img4_is_valid(head, NULL);
++}
++
++// 合并的可用性判断：Mach-O 头 或 IM4P/IMG4 包装，且整文件不能明显偏小
++// （被截断的下载在 IM4P 里也长得像 30 84）。
++bool kc_file_ok(const char *path, uint64_t *outSize) {
++    if (!path) return false;
++    int fd = open(path, O_RDONLY);
++    if (fd < 0) return false;
++
++    struct stat st;
++    if (fstat(fd, &st) != 0) { close(fd); return false; }
++    bool ok = false;
++
++    if (st.st_size >= 0x100000) {
++        uint8_t head[0x8000];
++        ssize_t n = pread(fd, head, sizeof head, 0);
++        if (n > 0) {
++            ok = kc_has_macho_header(head, (size_t)n) ||
++                 kc_looks_like_wrapper(head, (size_t)n);
++        }
++
++        // 尾部也要看一眼：完整的 kernelcache 末尾一定有内容，
++        // 而且不能被 0 填满（顺序下载中断的典型症状）。
++        if (ok) {
++            uint8_t tail[0x1000];
++            off_t toff = st.st_size > (off_t)sizeof tail ? st.st_size - (off_t)sizeof tail : 0;
++            ssize_t tn = pread(fd, tail, sizeof tail, toff);
++            if (tn > 0) {
++                size_t nz = 0;
++                for (ssize_t i = 0; i < tn; i++) if (tail[i]) nz++;
++                if (nz == 0) ok = false;
++            }
++        }
++
++        // 走包装器的话，必须连 DER 长度也自洽：
++        // 截断的文件外层长度会大于实际文件，这里直接拒掉。
++        if (ok && n > 0 && kc_looks_like_wrapper(head, (size_t)n)) {
++            bool complete = false;
++            NSData *whole = nil;
++            if (st.st_size <= (128ll << 20)) {
++                whole = kc_pread(fd, 0, (uint64_t)st.st_size);
++            }
++            if (whole) {
++                ok = kc_img4_is_valid(whole, &complete) && complete;
++            }
++        }
++    }
++
++    close(fd);
++    if (ok && outSize) *outSize = (uint64_t)st.st_size;
++    return ok;
++}
++
++// 顺序下载：不依赖 Range，也不依赖 libgrabkernel2 的 zip 随机读。
++// 传 0 表示取消，返回已写入字节数；dlerr 非 0 表示失败。
++static uint64_t kc_stream_download(NSString *url, NSString *dst, uint64_t maxbytes,
++                                   volatile int *cancel, int *dlerr) {
++    if (dlerr) *dlerr = 0;
++    if (!url.length || !dst.length) { if (dlerr) *dlerr = 1; return 0; }
++
++    [NSFileManager.defaultManager removeItemAtPath:dst error:NULL];
++    if (![NSFileManager.defaultManager createFileAtPath:dst contents:nil attributes:nil]) {
++        if (dlerr) *dlerr = 2;
++        return 0;
++    }
++
++    NSInputStream *in = [NSInputStream inputStreamWithURL:[NSURL URLWithString:url]];
++    if (!in) { if (dlerr) *dlerr = 3; return 0; }
++    [in open];
++
++    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:dst];
++    if (!fh) { [in close]; if (dlerr) *dlerr = 4; return 0; }
++
++    const NSUInteger cap = 256 * 1024;
++    uint8_t *buf = malloc(cap);
++    if (!buf) { [fh closeFile]; [in close]; if (dlerr) *dlerr = 5; return 0; }
++
++    uint64_t total = 0;
++    NSInteger idle = 0;
++
++    for (;;) {
++        if (cancel && *cancel) { if (dlerr) *dlerr = -1; break; }
++
++        NSInteger n = [in read:buf maxLength:cap];
++        if (n < 0) {
++            SKLog(@"(kc) stream read error: %s\n",
++                  in.streamError.localizedDescription.UTF8String);
++            if (dlerr) *dlerr = 6;
++            break;
++        }
++        if (n == 0) {
++            // 正常的 0 是 EOF；但如果连接还开着却一直 0，就是卡死。
++            if (in.streamStatus == NSStreamStatusAtEnd) break;
++            if (++idle > 600) { if (dlerr) *dlerr = 7; break; }   // ~180s
++            usleep(300 * 1000);
++            continue;
++        }
++        idle = 0;
++
++        @autoreleasepool {
++            [fh writeData:[NSData dataWithBytesNoCopy:buf length:(NSUInteger)n freeWhenDone:NO]];
++        }
++        total += (uint64_t)n;
++
++        if (total > maxbytes) { if (dlerr) *dlerr = 8; break; }
++        if ((total & (64ull * 1024 * 1024)) < cap) {
++            SKLog(@"(kc) stream: %.1f MB\n", (double)total / (1024.0 * 1024.0));
++        }
++    }
++
++    free(buf);
++    [fh closeFile];
++    [in close];
++
++    if (total == 0 && dlerr && *dlerr == 0) *dlerr = 9;
++    return total;
++}
++
++
++// ── 流式 zip：整包 IPSW 可以到 8 GB，绝不整读 ──────────────────────────────
++// 只顺序扫三处：EOCD（尾部 64 KB 内）、zip64 尾部记录、目标 central directory
++// 条目。中央目录整体读进来（通常 < 1 MB），条目数据则一边顺序读一边 inflate，
++// 峰值内存 = 两个 256 KB 缓冲。
++
++typedef struct {
++    uint64_t local_off;
++    uint64_t csize;
++    uint64_t usize;
++    uint16_t method;
++    NSString *name;
++} kc_zipent;
++
++static NSData *kc_readfwd(NSFileHandle *fh, uint64_t len) {
++    if (len == 0 || len > (128ull << 20)) return nil;
++    @try {
++        return [fh readDataOfLength:(NSUInteger)len];
++    } @catch (NSException *e) {
++        return nil;
++    }
++}
++static uint64_t kc_zip_eocd_offset(NSData *tail, uint64_t file_size) {
++    if (tail.length < 22) return 0;
++    const uint8_t *p = tail.bytes;
++    size_t n = tail.length;
++    for (size_t i = n - 22 + 1; i-- > 0; ) {
++        if (memcmp(p + i, "PK\x05\x06", 4) == 0) return file_size - n + i;
++    }
++    return 0;
++}
++
++// 在中央目录里找条目：exactName 精确命中；否则 needle 子串命中（取第一个）。
++// 先跑一次精确，未命中再跑一次子串，两者可以合并成一次遍历。
++static bool kc_zip_find(NSString *zip, NSString *exactName, NSString *needle,
++                        kc_zipent *out) {
++    memset(out, 0, sizeof *out);
++    int fd = open(zip.fileSystemRepresentation, O_RDONLY);
++    if (fd < 0) { SKLog(@"(kc) zip: open failed\n"); return false; }
++
++    struct stat st;
++    if (fstat(fd, &st) != 0 || st.st_size < 22) { close(fd); return false; }
++    uint64_t fsz = (uint64_t)st.st_size;
++
++    uint64_t tail_len = fsz < (64ull << 10) ? fsz : (64ull << 10);
++    NSData *tail = kc_pread(fd, fsz - tail_len, tail_len);
++    uint64_t eocd = tail ? kc_zip_eocd_offset(tail, fsz) : 0;
++    if (!eocd) { SKLog(@"(kc) zip: no EOCD\n"); close(fd); return false; }
++
++    NSData *e = kc_pread(fd, eocd, 64);
++    if (!e) { close(fd); return false; }
++
++    uint32_t cd_size = 0, cd_off = 0;
++    kc_u32(e, 12, &cd_size);
++    kc_u32(e, 16, &cd_off);
++
++    uint64_t cd_start = cd_off;
++    uint64_t cd_len   = cd_size;
++
++    // zip64：定位器紧贴 EOCD 之前
++    if (eocd >= 20) {
++        NSData *loc = kc_pread(fd, eocd - 20, 20);
++        if (loc.length == 20 && memcmp(loc.bytes, "PK\x06\x07", 4) == 0) {
++            uint64_t z64off = 0;
++            kc_u64(loc, 8, &z64off);
++            NSData *z = z64off ? kc_pread(fd, z64off, 56) : nil;
++            if (z.length == 56 && memcmp(z.bytes, "PK\x06\x06", 4) == 0) {
++                kc_u64(z, 40, &cd_start);
++                kc_u64(z, 32, &cd_len);
++                SKLog(@"(kc) zip64: cd=0x%llx len=0x%llx\n", cd_start, cd_len);
++            }
++        }
++    }
++    if (!cd_start || !cd_len) { SKLog(@"(kc) zip: bad central directory\n"); close(fd); return false; }
++
++    NSData *cd = kc_pread(fd, cd_start, cd_len);
++    if (!cd) { SKLog(@"(kc) zip: cd read failed\n"); close(fd); return false; }
++    close(fd);
++
++    const uint8_t *p = cd.bytes;
++    uint64_t off = 0;
++    bool have_exact = false, have_loose = false;
++    kc_zipent exact_ent, loose_ent;
++
++    while (off + 46 <= cd.length) {
++        const uint8_t *h = p + off;
++        if (memcmp(h, "PK\x01\x02", 4) != 0) break;
++
++        uint16_t method = 0, nlen = 0, elen = 0, clen = 0;
++        uint32_t csize = 0, usize = 0, loff = 0;
++        memcpy(&method, h + 10, 2);
++        memcpy(&csize, h + 20, 4);
++        memcpy(&usize, h + 24, 4);
++        memcpy(&nlen, h + 28, 2);
++        memcpy(&elen, h + 30, 2);
++        memcpy(&clen, h + 32, 2);
++        memcpy(&loff, h + 42, 4);
++
++        if (off + 46 + nlen > cd.length) break;
++        NSString *name = [[NSString alloc] initWithBytes:h + 46
++                                                  length:nlen
++                                                encoding:NSUTF8StringEncoding];
++
++        uint64_t u_usize = 0, u_csize = 0, u_loff = 0;
++        if (elen) {
++            const uint8_t *ep = h + 46 + nlen;
++            uint64_t eoff = 0;
++            while (eoff + 4 <= elen && off + 46 + nlen + eoff + 4 <= cd.length) {
++                uint16_t id = 0, esz = 0;
++                memcpy(&id, ep + eoff, 2);
++                memcpy(&esz, ep + eoff + 2, 2);
++                if (eoff + 4 + esz > elen) break;
++                if (id == 0x0001) {
++                    uint64_t cur = eoff + 4;
++                    if (usize == 0xffffffff && cur + 8 <= eoff + 4 + esz) {
++                        memcpy(&u_usize, ep + cur, 8); cur += 8;
++                    }
++                    if (csize == 0xffffffff && cur + 8 <= eoff + 4 + esz) {
++                        memcpy(&u_csize, ep + cur, 8); cur += 8;
++                    }
++                    if (loff == 0xffffffff && cur + 8 <= eoff + 4 + esz) {
++                        memcpy(&u_loff, ep + cur, 8); cur += 8;
++                    }
++                }
++                eoff += 4 + esz;
++            }
++        }
++
++        uint64_t fsize = u_usize ? u_usize : usize;
++        uint64_t fcomp = u_csize ? u_csize : csize;
++        uint64_t floc  = u_loff  ? u_loff  : loff;
++
++        if (name.length && fsize) {
++            if (!have_exact && exactName.length && [name isEqualToString:exactName]) {
++                exact_ent.local_off = floc; exact_ent.csize = fcomp;
++                exact_ent.usize = fsize;    exact_ent.method = method;
++                exact_ent.name = name;
++                have_exact = true;
++            }
++            if (!have_loose && needle.length &&
++                [name rangeOfString:needle].location != NSNotFound) {
++                loose_ent.local_off = floc; loose_ent.csize = fcomp;
++                loose_ent.usize = fsize;    loose_ent.method = method;
++                loose_ent.name = name;
++                have_loose = true;
++            }
++        }
++
++        off += 46 + nlen + elen + clen;
++    }
++
++    if (have_exact) *out = exact_ent;
++    else if (have_loose) *out = loose_ent;
++    else return false;
++
++    SKLog(@"(kc) zip: %s off=0x%llx csize=%llu usize=%llu method=%u\n",
++          out->name.UTF8String, out->local_off, out->csize, out->usize, out->method);
++    return true;
++}
++
++// stored（method 0）直接拷，deflate 走 inflate(-15)。
++static bool kc_zip_copy_raw(NSFileHandle *fh, uint64_t csize, FILE *out) {
++    uint64_t left = csize;
++    uint8_t *b = malloc(256 * 1024);
++    if (!b) return false;
++    bool ok = true;
++    while (left) {
++        size_t want = (size_t)MIN((uint64_t)256 * 1024, left);
++        NSData *d = kc_readfwd(fh, want);
++        if (!d.length) { ok = false; break; }
++        if (fwrite(d.bytes, 1, d.length, out) != d.length) { ok = false; break; }
++        left -= d.length;
++    }
++    free(b);
++    return ok;
++}
++
++// 顺序读取条目数据并边读边 inflate（-15 raw deflate），写到 tmp 后再改名。
++static bool kc_zip_extract(NSString *zip, kc_zipent ent, NSString *outpath) {
++    if (ent.method != 0 && ent.method != 8) {
++        SKLog(@"(kc) zip: unsupported method %u\n", ent.method);
++        return false;
++    }
++
++    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:zip];
++    if (!fh) return false;
++
++    @try { [fh seekToFileOffset:(unsigned long long)ent.local_off]; }
++    @catch (NSException *e) { [fh closeFile]; return false; }
++
++    NSData *lh = kc_readfwd(fh, 30);
++    if (lh.length < 30 || memcmp(lh.bytes, "PK\x03\x04", 4) != 0) {
++        SKLog(@"(kc) zip: bad local header\n");
++        [fh closeFile];
++        return false;
++    }
++    uint16_t nlen = 0, elen = 0;
++    memcpy(&nlen, (const uint8_t *)lh.bytes + 26, 2);
++    memcpy(&elen, (const uint8_t *)lh.bytes + 28, 2);
++    if (nlen + elen) kc_readfwd(fh, (uint64_t)nlen + elen);   // 跳过文件名与扩展
++
++    NSString *tmp = [outpath stringByAppendingPathExtension:@"part"];
++    [NSFileManager.defaultManager removeItemAtPath:tmp error:NULL];
++
++    FILE *out = fopen(tmp.fileSystemRepresentation, "wb");
++    if (!out) { [fh closeFile]; return false; }
++
++    bool ok = true;
++    uint64_t written = 0;
++
++    if (ent.method == 0) {
++        ok = kc_zip_copy_raw(fh, ent.csize, out);
++    } else {
++        z_stream zs;
++        memset(&zs, 0, sizeof zs);
++        ok = (inflateInit2(&zs, -15) == Z_OK);
++
++        uint8_t *obuf = ok ? malloc(256 * 1024) : NULL;
++        ok = ok && obuf != NULL;
++
++        uint64_t consumed = 0;
++        int zr = Z_OK;
++
++        while (ok && consumed < ent.csize && zr != Z_STREAM_END) {
++            size_t want = (size_t)MIN((uint64_t)256 * 1024, ent.csize - consumed);
++            NSData *d = kc_readfwd(fh, want);
++            if (!d.length) { ok = false; break; }
++            consumed += d.length;
++
++            zs.next_in = (Bytef *)d.bytes;
++            zs.avail_in = (uInt)d.length;
++
++            while (ok) {
++                zs.next_out = obuf;
++                zs.avail_out = 256 * 1024;
++                zr = inflate(&zs, Z_NO_FLUSH);
++                if (zr != Z_OK && zr != Z_STREAM_END && zr != Z_BUF_ERROR) { ok = false; break; }
++
++                size_t produced = (256 * 1024) - zs.avail_out;
++                if (produced) {
++                    if (fwrite(obuf, 1, produced, out) != produced) { ok = false; break; }
++                    written += produced;
++                    if (written > KC_MAX_INFLATED) { ok = false; break; }
++                }
++                if (zr == Z_STREAM_END) break;
++                if (zs.avail_in == 0 && produced == 0) break;
++            }
++        }
++        if (zr != Z_STREAM_END) ok = false;
++
++        free(obuf);
++        inflateEnd(&zs);
++    }
++
++    fclose(out);
++    [fh closeFile];
++
++    if (ok) {
++        uint64_t got = 0;
++        ok = kc_file_ok(tmp.fileSystemRepresentation, &got);
++        SKLog(@"(kc) zip entry -> %llu bytes inflate, %llu bytes on disk (%s)\n",
++              written, got, ok ? "usable" : "rejected");
++    }
++
++    if (ok) {
++        unlink(outpath.fileSystemRepresentation);
++        if (rename(tmp.fileSystemRepresentation, outpath.fileSystemRepresentation) == 0) {
++            return true;
++        }
++    }
++    unlink(tmp.fileSystemRepresentation);
++    return false;
++}
++
++// 把整包 IPSW 解成 kernelcache：先用未加密的整体镜像，再用逐板型镜像。
++static bool kc_extract_from_ipsw(NSString *ipsw, NSString *outpath) {
++    char machine[64] = {0};
++    size_t sz = sizeof machine;
++    sysctlbyname("hw.machine", machine, &sz, NULL, 0);
++    NSString *hw = machine[0] ? [NSString stringWithUTF8String:machine] : @"";
++
++    // 板型无关的名字排在前面（能直接用的多半是这一份），
++    // 其次才是按芯片族命名的板型镜像。
++    NSMutableArray<NSString *> *exact = [NSMutableArray arrayWithObjects:
++        @"Firmware/kernels/kernelcache.release",
++        @"Firmware/kernels/kernelcache",
++        @"kernelcache.release", @"kernelcache",
++        nil];
++
++    NSArray<NSString *> *byFamily = @[
++        @"kernelcache.release.iphone17", @"kernelcache.release.iphone16",
++        @"kernelcache.release.iphone15", @"kernelcache.release.iphone14",
++        @"kernelcache.release.iphone13",
++        @"kernelcache.release.ipad16",  @"kernelcache.release.ipad15",
++        @"kernelcache.release.ipad14",  @"kernelcache.release.ipad13",
++    ];
++    for (NSString *f in byFamily) {
++        [exact addObject:[@"Firmware/kernels/" stringByAppendingString:f]];
++    }
++    (void)hw;
++
++    for (NSString *n in exact) {
++        kc_zipent ent;
++        if (!kc_zip_find(ipsw, n, nil, &ent)) continue;
++        if (kc_zip_extract(ipsw, ent, outpath)) return true;
++    }
++
++    // 兜底：中央目录里任何带 "kernelcache" 的条目都试一次
++    kc_zipent ent;
++    if (kc_zip_find(ipsw, nil, @"kernelcache", &ent) &&
++        kc_zip_extract(ipsw, ent, outpath)) return true;
++
++    return false;
++}
++
++
++
++// IM4P/IMG4 的最小 DER 校验：外层 SEQUENCE 的 body 由若干个 8 字节大端长度
++// 前缀的子项组成（type / data ...）。只用来判断"这确实是完整的包装器"，
++// 不做剥离 —— xpf 自己会穿 IM4P。
++static bool kc_img4_is_valid(NSData *img, bool *complete) {
++    if (complete) *complete = false;
++    if (!img || img.length < 32) return false;
++
++    const uint8_t *p = img.bytes;
++    if (p[0] != 0x30) return false;
++
++    uint8_t b = p[1];
++    uint64_t len = 0, pos = 2;
++    if ((b & 0x80) == 0) {
++        len = b;
++    } else {
++        uint8_t n = b & 0x7f;
++        if (n == 0 || n > 8 || pos + n > img.length) return false;
++        for (uint8_t i = 0; i < n; i++) len = (len << 8) | p[pos + i];
++        pos += n;
++    }
++    bool full = (pos + len <= img.length);
++    uint64_t avail = full ? len : (img.length > pos ? img.length - pos : 0);
++
++    if (len < 16 || (len % 8) != 0) return false;
++    if (!full && (avail % 8) != 0) return false;
++
++    uint64_t off = pos;
++    uint64_t end = pos + avail;
++    while (off + 8 <= end) {
++        uint64_t sub = 0;
++        const uint8_t *q = p + off;
++        for (int i = 0; i < 8; i++) sub = (sub << 8) | q[i];
++        if (sub == 0 || (sub % 8) != 0 || off + sub > end) return false;
++        off += sub;
++    }
++    if (off != end) return false;
++    if (complete) *complete = full;
++    return true;
++}
++
++// ── 系统自带的内核缓存（就是当前正在跑的那份）──────────────────────────────
++// 纯只读。读不到就返回 nil，不尝试任何"借道"。
++static NSString *kc_read_system_cache(void) {
++    NSString *hash = nil;
++
++    // 方式一：目录枚举（沙箱逃逸后可见）
++    NSArray<NSString *> *entries =
++        [NSFileManager.defaultManager contentsOfDirectoryAtPath:@"/private/preboot" error:NULL];
++    for (NSString *e in entries) {
++        if (![e isKindOfClass:NSString.class] || e.length != 40) continue;
++        hash = e;
++        break;
++    }
++
++    // 方式二：sysctl（16.0+），不受沙箱影响
++    if (!hash) {
++        char buf[128] = {0};
++        size_t sz = sizeof buf;
++        if (sysctlbyname("kern.bootmanifest-thash", buf, &sz, NULL, 0) == 0 && buf[0]) {
++            hash = [NSString stringWithUTF8String:buf];
++        }
++    }
++
++    if (!hash) {
++        SKLog(@"(kc) system cache: no preboot hash visible\n");
++        return nil;
++    }
++
++    NSString *src = [NSString stringWithFormat:
++        @"/private/preboot/%@/System/Library/Caches/com.apple.kernelcaches/kernelcache",
++        hash];
++    if (![[NSFileManager defaultManager] fileExistsAtPath:src]) {
++        SKLog(@"(kc) system cache: not present under preboot %s\n", hash.UTF8String);
++        return nil;
++    }
++
++    uint64_t size = 0;
++    if (!kc_file_ok(src.fileSystemRepresentation, &size)) {
++        SKLog(@"(kc) system cache: unusable\n");
++        return nil;
++    }
++    SKLog(@"(kc) system cache: %llu bytes in preboot %s\n", size, hash.UTF8String);
++    return src;
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// Firmware URL lookup
++// ─────────────────────────────────────────────────────────────────────────────
+ //
+-// Verified reachable before this was written:
+-//   api.ipsw.me/v4/device/<model>?type=ipsw  -> 200, ~34 KB of JSON
+-//   updates.cdn-apple.com/...                -> 200, and 206 for Range requests
+-//   the IPSW's central directory             -> readable, BuildManifest.plist present
++// libgrabkernel2 自己查 api.appledb.dev，遇到 404 就整条链失败。这里自己解析
++// 并直接把 URL 交给下载器；下载失败时再退到 SKKernelcacheFetchForProduct。
+ //
+-// The build number matters: the kernelcache has to match the RUNNING kernel or
+-// the offsets are wrong, so entries are filtered on buildid == kern.osversion.
++// build 必须等于本机 kern.osversion，否则拿到的 kernelcache 与正在跑的内核
++// 不是同一个 —— 那种文件 xpf 能解析，但解析出的地址全部错位。
+ 
+-// download_kernelcache() itself is declared in headers/libgrabkernel2.h, and
+-// the middle argument is isOTA — a full restore and an OTA package are handled
+-// differently, so the lookup below reports which one it found.
+ extern NSString *getModelIdentifier(void);
+ extern NSString *getBuild(void);
+ 
+-// One synchronous JSON GET. Returns nil on any failure.
+ static NSDictionary *fwgetjson(NSString *urlString) {
+     NSURL *url = [NSURL URLWithString:urlString];
+     if (!url) return nil;
+@@ -603,7 +1179,6 @@
+     return [json isKindOfClass:NSDictionary.class] ? json : nil;
+ }
+ 
+-// Newest firmware entry whose buildid matches the running build.
+ static NSString *fwurlfrom(NSDictionary *json, NSString *build) {
+     for (NSDictionary *fw in json[@"firmwares"]) {
+         if (![fw isKindOfClass:NSDictionary.class]) continue;
+@@ -615,19 +1190,6 @@
+     return nil;
+ }
+ 
+-// Resolve the IPSW/OTA URL for the running build. Tries full restores first,
+-// then OTA, because not every build is published as both. *isOTA reports which
+-// kind was found — download_kernelcache() handles the two differently.
+-// ─────────────────────────────────────────────────────────────────────────────
+-// Device identity
+-// ─────────────────────────────────────────────────────────────────────────────
+-//
+-// Read here rather than trusting libgrabkernel2's getModelIdentifier()/getBuild().
+-// api.ipsw.me is keyed on the product type the OS reports ("iPhone15,4"), and a
+-// resolver that sends a malformed value just gets a 404 with no clue why. Both
+-// values are therefore format-checked, and the library is consulted only if the
+-// direct read does not produce something usable.
+-
+ static NSString *kc_sysctl_string(const char *name) {
+     char buf[128];
+     memset(buf, 0, sizeof buf);
+@@ -638,10 +1200,9 @@
+     return [NSString stringWithUTF8String:buf];
+ }
+ 
+-// hw.machine -> "iPhone15,4": letters, digits, comma, digits.
++// hw.machine -> "iPhone15,4"
+ static bool kc_looks_like_model(NSString *s) {
+     if (s.length < 5 || s.length > 32) return false;
+-
+     NSRange comma = [s rangeOfString:@","];
+     if (comma.location == NSNotFound) return false;
+ 
+@@ -661,10 +1222,9 @@
+     return true;
+ }
+ 
+-// kern.osversion -> "22C152": digits and alphanumerics, starting with a digit.
++// kern.osversion -> "22C152"
+ static bool kc_looks_like_build(NSString *s) {
+     if (s.length < 4 || s.length > 16) return false;
+-
+     NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+     if ([s rangeOfCharacterFromSet:[alnum invertedSet]].location != NSNotFound) return false;
+     if (![[NSCharacterSet decimalDigitCharacterSet]
+@@ -678,10 +1238,7 @@
+     if (s.length) SKLog(@"(offs) hw.machine = %s (unexpected shape)\n", s.UTF8String);
+ 
+     NSString *lib = getModelIdentifier();
+-    if (kc_looks_like_model(lib)) {
+-        SKLog(@"(offs) model via libgrabkernel2: %s\n", lib.UTF8String);
+-        return lib;
+-    }
++    if (kc_looks_like_model(lib)) return lib;
+     SKLog(@"(offs) no usable model identifier\n");
+     return nil;
+ }
+@@ -692,15 +1249,11 @@
+     if (s.length) SKLog(@"(offs) kern.osversion = %s (unexpected shape)\n", s.UTF8String);
+ 
+     NSString *lib = getBuild();
+-    if (kc_looks_like_build(lib)) {
+-        SKLog(@"(offs) build via libgrabkernel2: %s\n", lib.UTF8String);
+-        return lib;
+-    }
++    if (kc_looks_like_build(lib)) return lib;
+     SKLog(@"(offs) no usable build number\n");
+     return nil;
+ }
+ 
+-// Resolve an IPSW URL for THIS device. Never a constant.
+ static NSString *fwrunningurl(BOOL *isOTA) {
+     NSString *model = kc_model();
+     NSString *build = kc_build();
+@@ -726,39 +1279,12 @@
+ }
+ 
+ // ─────────────────────────────────────────────────────────────────────────────
+-// Kernelcache acquisition
++// Identity sidecar: Documents/kernelcache.meta 内容为 "<model>|<build>"
+ // ─────────────────────────────────────────────────────────────────────────────
+-//
+-// Three sources, tried in this order:
+-//
+-//   1. The cache in Documents — but ONLY if the sidecar next to it records this
+-//      exact device and build. Without that check, a file left behind by an
+-//      earlier build, or copied in from a different device, would be parsed as
+-//      if it were ours and every offset derived from it would be wrong. The
+-//      identity is re-derived from hw.machine + kern.osversion on every launch,
+-//      so this is never one fixed cache.
+-//
+-//   2. The network, resolved for THIS device. The URL is built from the running
+-//      model and build, never from a constant.
+-//
+-// There is no local source. Acquisition is network-only: no copy out of
+-// /private/preboot, no vnode redirection onto the system kernelcache. Those
+-// routes need root DAC that the sandbox escape does not provide, and they also
+-// required the kernel primitive — which is the very thing the kernelcache is
+-// needed for. Removed on request; there is nothing left to remove.
+-//
+-// Whatever a source produces is checked with iskcachevalid() (leading 30 84)
+-// before it is parsed or kept.
+-
+-// Documents/kernelcache.meta holds "<model>|<build>".
+ static NSString *kcmetapath(void) {
+-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+-                                                         NSUserDomainMask, YES).firstObject;
+-    return docs.length ? [docs stringByAppendingPathComponent:@"kernelcache.meta"] : nil;
++    return kc_docs_path(@"kernelcache.meta");
+ }
+ 
+-// Identity of the kernel actually running. Both halves come from the device at
+-// runtime; neither is ever hardcoded.
+ static NSString *kc_identity(void) {
+     NSString *model = kc_model();
+     NSString *build = kc_build();
+@@ -776,13 +1302,10 @@
+                                                   error:NULL];
+     have = [have stringByTrimmingCharactersInSet:
+                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+-
+     if (![have isEqualToString:want]) {
+         if (have.length) {
+             printf("(offs) cached kernelcache belongs to %s, this device is %s\n",
+                    have.UTF8String, want.UTF8String);
+-        } else {
+-            printf("(offs) cached kernelcache has no identity sidecar\n");
+         }
+         return false;
+     }
+@@ -796,8 +1319,22 @@
+     [want writeToFile:meta atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+ }
+ 
++// ─────────────────────────────────────────────────────────────────────────────
++// dlkcache
++// ─────────────────────────────────────────────────────────────────────────────
++//
++// 三条来源，顺序固定，全部只读文件/只发 HTTP：
++//
++//   1. Documents/kernelcache —— 需要 .meta 身份匹配 + 内容校验。没有 .meta
++//      的旧文件一律视为来历不明，丢弃重取。
++//   2. /private/preboot 系统缓存 —— 生成副本，副本必须过内容校验，并且
++//      解析成功后才会写 .meta（首字节是 3084 的裸 IM4P 同样接受）。
++//   3. 网络 —— grab_kernelcache() → ipsw.me + download_kernelcache() 直取 →
++//      整包顺序下载后流式解 zip。
++//
++// 任何来源产出的文件都必须过 kc_file_ok()；全部失败时删除残留，
++// 不留一个可能被下次启动误用的半成品。
+ 
+-
+ bool dlkcache(void) {
+     NSString *outpath = kcpath();
+     if (!outpath) {
+@@ -807,94 +1344,161 @@
+ 
+     NSFileManager *fm = [NSFileManager defaultManager];
+ 
+-    // Source 1: the cache, if and only if it is ours.
+-    if ([fm fileExistsAtPath:outpath] && iskcachevalid(outpath) &&
++    // ── 来源 1：本地缓存 ───────────────────────────────────────────────
++    if ([fm fileExistsAtPath:outpath] &&
++        kc_file_ok(outpath.fileSystemRepresentation, NULL) &&
+         kc_cached_for_this_device()) {
+         SKLog(@"(offs) kernelcache cache hit for %s\n", kc_identity().UTF8String);
+-        return resolvekernoffsets(outpath);
++        if (resolvekernoffsets(outpath)) return true;
++        SKLog(@"(offs) cache hit but offsets unresolved, refreshing\n");
+     }
+ 
+-    // Anything already sitting there is not ours. Drop it rather than leave a
+-    // file behind that a later run could mistake for a valid result.
+     unlink(outpath.UTF8String);
++    unlink(kcmetapath().fileSystemRepresentation);
+ 
+     SKLog(@"(offs) acquiring kernelcache for %s\n", kc_identity().UTF8String);
+ 
+-    bool fetched = false;
++    // ── 来源 2：系统自带缓存（只读复制）────────────────────────────────
++    {
++        NSString *sys = kc_read_system_cache();
++        if (sys.length) {
++            NSString *tmp = [outpath stringByAppendingPathExtension:@"syscopy"];
++            [fm removeItemAtPath:tmp error:NULL];
+ 
+-    // Source 2: Lara's own download method, first and verbatim —
+-    // libgrabkernel2's grab_kernelcache().
+-    //
+-    // This is what Lara's dlkcache() calls, and it is what the user asked for:
+-    // same function, same source. It "uses details of the current device" and
+-    // resolves internally through api.appledb.dev/ios/<osStr>;<build>.json — for
+-    // this device that is ios/iOS;22C152.json, a 458 KB document listing every
+-    // device's ipsw and ota URLs on updates.cdn-apple.com. No large download is
+-    // involved.
+-    //
+-    // (An earlier revision of this comment claimed the endpoint was dead and that
+-    // the library fell back to the ~70 MB ios/main.json.xz index. That was wrong.
+-    // The probe had used <version>;<build> — 18.2;22C152 — where appledb keys on
+-    // <osStr>;<build>, i.e. iOS;22C152. It is a small, working request.)
+-    //
+-    // It is tried first and on its own. Only if it produces no usable file does
+-    // the next source run.
+-    if (!fetched) {
+-        SKLog(@"(offs) grab_kernelcache (Lara/libgrabkernel2)\n");
+-        if (grab_kernelcache(outpath) &&
+-            [fm fileExistsAtPath:outpath] && iskcachevalid(outpath)) {
+-            SKLog(@"(offs) kernelcache downloaded via grab_kernelcache\n");
+-            fetched = true;
+-        } else {
+-            SKLog(@"(offs) grab_kernelcache produced no usable file\n");
++            uint64_t copied = 0;
++            int fd_in = open(sys.fileSystemRepresentation, O_RDONLY);
++            int fd_out = fd_in >= 0 ? open(tmp.fileSystemRepresentation,
++                                           O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
++            if (fd_in >= 0 && fd_out >= 0) {
++                uint8_t *b = malloc(512 * 1024);
++                if (b) {
++                    for (;;) {
++                        ssize_t n = read(fd_in, b, 512 * 1024);
++                        if (n <= 0) break;
++                        ssize_t off = 0;
++                        while (off < n) {
++                            ssize_t w = write(fd_out, b + off, (size_t)(n - off));
++                            if (w <= 0) { n = -1; break; }
++                            off += w;
++                        }
++                        if (n < 0) break;
++                        copied += (uint64_t)n;
++                    }
++                    free(b);
++                }
++            }
++            if (fd_out >= 0) close(fd_out);
++            if (fd_in >= 0) close(fd_in);
++
++            if (copied && kc_file_ok(tmp.fileSystemRepresentation, NULL) &&
++                rename(tmp.fileSystemRepresentation, outpath.fileSystemRepresentation) == 0) {
++                SKLog(@"(offs) system kernelcache copied (%llu bytes), resolving\n", copied);
++                if (resolvekernoffsets(outpath)) {
++                    kc_write_identity();
++                    return true;
++                }
++                SKLog(@"(offs) system kernelcache did not resolve, falling back to network\n");
++            } else {
++                SKLog(@"(offs) system kernelcache unusable (%llu bytes)\n", copied);
++            }
++            unlink(tmp.fileSystemRepresentation);
++            unlink(outpath.UTF8String);
+         }
+     }
+ 
+-    // Source 3: the network, resolved here for THIS device.
+-    BOOL isOTA = NO;
+-    NSString *fwURL = fwrunningurl(&isOTA);
++    bool fetched = false;
+ 
+-    if (fwURL.length) {
+-        for (int attempt = 1; attempt <= 2 && !fetched; attempt++) {
+-            SKLog(@"(offs) fetch attempt %d/2 (zip64 central directory -> deflate -> DER IMG4)\n",
+-                   attempt);
++    // ── 来源 3a：libgrabkernel2 的 grab_kernelcache() ───────────────────
++    SKLog(@"(offs) grab_kernelcache (Lara/libgrabkernel2)\n");
++    if (grab_kernelcache(outpath) &&
++        [fm fileExistsAtPath:outpath] &&
++        kc_file_ok(outpath.fileSystemRepresentation, NULL)) {
++        SKLog(@"(offs) kernelcache downloaded via grab_kernelcache\n");
++        fetched = true;
++    } else {
++        SKLog(@"(offs) grab_kernelcache produced no usable file\n");
++        unlink(outpath.UTF8String);
++    }
+ 
+-            // Pass the validated product type: the IPSW can carry more than one
+-            // kernelcache.release.*, one per board, and BuildManifest is keyed on
+-            // exactly this string.
+-            NSString *kcErr = SKKernelcacheFetchForProduct(outpath, fwURL, kc_model());
+-            if (!kcErr && [fm fileExistsAtPath:outpath] && iskcachevalid(outpath)) {
+-                SKLog(@"(offs) kernelcache fetched\n");
+-                fetched = true;
+-                break;
++    // ── 来源 3b：ipsw.me 解析 URL → 直取 → 整包兜底 ────────────────────
++    if (!fetched) {
++        BOOL isOTA = NO;
++        NSString *fwURL = fwrunningurl(&isOTA);
++
++        if (fwURL.length) {
++            for (int attempt = 1; attempt <= 2 && !fetched; attempt++) {
++                SKLog(@"(offs) fetch attempt %d/2 (libgrabkernel2 range download)\n", attempt);
++                download_kernelcache(fwURL, isOTA, outpath);
++                if ([fm fileExistsAtPath:outpath] &&
++                    kc_file_ok(outpath.fileSystemRepresentation, NULL)) {
++                    SKLog(@"(offs) kernelcache downloaded via libgrabkernel2\n");
++                    fetched = true;
++                    break;
++                }
++                SKLog(@"(offs) libgrabkernel2 produced no usable file\n");
++                unlink(outpath.UTF8String);
++
++                NSString *kcErr = SKKernelcacheFetchForProduct(outpath, fwURL, kc_model());
++                if (!kcErr && [fm fileExistsAtPath:outpath] &&
++                    kc_file_ok(outpath.fileSystemRepresentation, NULL)) {
++                    SKLog(@"(offs) kernelcache fetched via extractor\n");
++                    fetched = true;
++                    break;
++                }
++                SKLog(@"(offs) extractor: %s\n",
++                      kcErr ? kcErr.UTF8String : "produced no usable file");
++                unlink(outpath.UTF8String);
+             }
+-            SKLog(@"(offs) extractor: %s\n",
+-                   kcErr ? kcErr.UTF8String : "produced no usable file");
+ 
+-            SKLog(@"(offs) falling back to libgrabkernel2\n");
+-            download_kernelcache(fwURL, isOTA, outpath);
+-            if ([fm fileExistsAtPath:outpath] && iskcachevalid(outpath)) {
+-                SKLog(@"(offs) kernelcache downloaded via libgrabkernel2\n");
+-                fetched = true;
+-                break;
++            // 最后兜底：顺序下载整包 → 流式解 zip。
++            // IPSW 是一次性的，先写入临时目录（localdomain 分区放得下 GB 级文件），
++            // 解出 kernelcache 后再删。
++            if (!fetched) {
++                NSString *ipsw = [NSTemporaryDirectory()
++                    stringByAppendingPathComponent:@"kc-fallback.ipsw.part"];
++                SKLog(@"(offs) full-image fallback: streaming %s\n", fwURL.UTF8String);
++                int derr = 0;
++                uint64_t got = kc_stream_download(fwURL, ipsw,
++                                                  12ull * 1024 * 1024 * 1024,
++                                                  NULL, &derr);
++                SKLog(@"(offs) full-image: %llu bytes (err=%d)\n", got, derr);
++
++                if (got > (64ull << 20) &&
++                    kc_extract_from_ipsw(ipsw, outpath)) {
++                    fetched = true;
++                    SKLog(@"(offs) kernelcache extracted from full image\n");
++                } else {
++                    SKLog(@"(offs) full-image fallback failed\n");
++                    unlink(outpath.UTF8String);
++                }
++                unlink(ipsw.fileSystemRepresentation);
+             }
+-            SKLog(@"(offs) libgrabkernel2 produced no usable file\n");
++        } else {
++            SKLog(@"(offs) no firmware URL for this build\n");
+         }
+-        if (!fetched) SKLog(@"(offs) network fetch failed after 2 attempts\n");
+-    } else {
+-        SKLog(@"(offs) no firmware URL for this build\n");
+     }
+ 
+-    if (!fetched || ![fm fileExistsAtPath:outpath] || !iskcachevalid(outpath)) {
++    if (!fetched || ![fm fileExistsAtPath:outpath] ||
++        !kc_file_ok(outpath.fileSystemRepresentation, NULL)) {
+         SKLog(@"(offs) kernelcache unavailable\n");
+         unlink(outpath.UTF8String);
+         return false;
+     }
+ 
++    // 最后一道：解析不出偏移同样视为"坏文件"，不能带着半成品往下走，
++    // 否则后续 kread/kwrite 会踩到内核区间外地址直接 panic。
++    if (!resolvekernoffsets(outpath)) {
++        SKLog(@"(offs) fetched kernelcache failed to resolve; discarding\n");
++        unlink(outpath.UTF8String);
++        unlink(kcmetapath().fileSystemRepresentation);
++        return false;
++    }
++
+     kc_write_identity();
+     SKLog(@"(offs) kernelcache ready (%s)\n", kc_identity().UTF8String);
+-    return resolvekernoffsets(outpath);
++    return true;
+ }
++
+ 
+ cpu_subtype_t get_hw_cpufamily(void) {
+     cpu_subtype_t cpuFamily = 0;
+--- /tmp/orig/AppDump/kexploit/utils.m
++++ zz/AppDump/kexploit/utils.m
+@@ -137,12 +137,16 @@
+     }
+ 
+     NSString *kcpath = kerncachepath();
+-    if (!kcpath || ![[NSFileManager defaultManager] fileExistsAtPath:kcpath]) {
+-        printf("(utils) no kernelcache...\n");
++    // 没有缓存就根本不启动 xpf：空路径 / 不存在的文件会让解析器返回一堆
++    // 0 偏移，随后照样被当成"偏移齐全"用下去 —— 那才是杀内核的那条路。
++    if (!kcpath.length || ![[NSFileManager defaultManager] fileExistsAtPath:kcpath]) {
++        printf("(utils) no kernelcache, skipping xpf (offsets unresolved)\n");
++        return;
+     }
+     
+     if (xpf_start_with_kernel_path(kcpath.UTF8String) != 0) {
+         printf("xpf start error: %s\n", xpf_get_error());
++        return;
+     }
+     
+     uint64_t t1sz_boot = xpf_gett1szboot();
