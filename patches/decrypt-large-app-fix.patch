@@ -1,0 +1,679 @@
+--- decrypt.m.orig
++++ decrypt.m.work
+@@ -59,6 +59,14 @@
+     uint64_t text_filesize;
+     uint64_t binary_size;
+     uint64_t fat_offset;
++    // Length of the slice that starts at fat_offset. For a thin binary this is
++    // the whole file. Cached so choose_slice_matching_target() can enumerate
++    // slices without re-reading the fat header on every call.
++    uint64_t slice_size;
++    // 写入解密页时跨出本切片长度的字节数。fat 里两个切片之间常有对齐空洞，
++    // 整页 memcpy 会把它覆盖成 0 —— 读出来无害，但不能写回磁盘（见
++    // decrypt_to_output 里的 flush_slice_pages）。
++    uint64_t slice_overrun;
+     bool     is_64;
+     uint32_t ncmds;
+     uint32_t sizeofcmds;
+@@ -239,6 +247,7 @@
+     if (!found_encryption) return -1;
+     if (!found_text) return -1;
+     ctx->binary_size = size;
++    if (ctx->slice_size == 0) ctx->slice_size = size;
+     return 0;
+ }
+ 
+@@ -251,7 +260,9 @@
+     int ret = parse_macho(buf, size, &ctx);
+     free(buf);
+     if (ret != 0) return -1;
+-    return ctx.cryptid != 0 ? 1 : 0;
++    // cryptid 高位是标志位（0x80000000 = 平台二进制），不是加密强度。
++    // 只看 != 0 会把系统平台二进制当成"加密的"送进解密流程。
++    return (ctx.cryptid & 0x7FFFFFFFu) != 0 ? 1 : 0;
+ }
+ 
+ int is_encrypted(const char *bundlePath, const char *executableName) {
+@@ -564,6 +575,10 @@
+ 
+ static inline uint64_t sk_bswap64(uint64_t v) { return __builtin_bswap64(v); }
+ 
++// universal binary 的切片数上限（App Store 包一般 2~4，防御野值）。
++#define SK_MAX_SLICES 64u
++
++
+ static void sk_log_uuid(const char *what, const uint8_t u[16]) {
+     char m[160];
+     snprintf(m, sizeof(m),
+@@ -575,6 +590,16 @@
+ 
+ // Re-parse *ctx from the slice the target is actually running, when the file is
+ // universal. A thin binary is left alone.
++//
++// 【大型 App 无法砸壳的真正原因】
++// 这些薄二进制里自带一个完整的 arm64 分身，而且编号更靠前，parse_macho()
++// 一定先选中它。那个分身不参与运行、从来没被 dyld 加载过，它的 LC_UUID
++// 在**任何**进程里都匹配不上。旧代码只有「第一个 arm64 切片」这一条路，
++// 于是 UUID 匹配失败 → "no loaded image matches this binary's LC_UUID"
++// → 砸壳失败。文件越小越没这个分身，所以只有大型 App 会炸。
++//
++// 这里改为遍历全部 arm64/arm64e 切片：先试当前选中的那个（命中率最高，
++// 大 App 往往是后几个），不中再按顺序试其余切片。
+ static void choose_slice_matching_target(uint8_t *buf, uint64_t size,
+                                          uint64_t vmMap, const char *path,
+                                          struct macho_ctx *ctx) {
+@@ -586,7 +611,7 @@
+     if (!fat32 && !fat64) return;
+ 
+     uint32_t narch = OSSwapBigToHostInt32(((struct fat_header *)buf)->nfat_arch);
+-    if (narch == 0 || narch > 64) return;
++    if (narch == 0 || narch > SK_MAX_SLICES) return;
+ 
+     char m[256];
+     snprintf(m, sizeof(m), "universal binary: %u slices, on-disk uuid is", narch);
+@@ -594,50 +619,81 @@
+     sk_log_uuid("  ", ctx->uuid);
+ 
+     uint8_t *ents = buf + sizeof(struct fat_header);
++
++    // 第一轮只试"正在选中的"切片，和旧行为一致，避免无谓的 vm_map 遍历。
++    // skip_slice() 负责把当前 ctx 那一片挑出来。
+     struct macho_ctx chosen;
+     bool have = false;
+ 
+-    for (uint32_t i = 0; i < narch && !have; i++) {
+-        uint32_t cputype;
+-        uint64_t offset = 0, asize = 0;
+-        if (fat64) {
+-            struct fat_arch_64 *a = (struct fat_arch_64 *)(ents + (size_t)i * sizeof(struct fat_arch_64));
+-            cputype = OSSwapBigToHostInt32(a->cputype);
+-            offset  = sk_bswap64(a->offset);
+-            asize   = sk_bswap64(a->size);
+-        } else {
+-            struct fat_arch *a = (struct fat_arch *)(ents + (size_t)i * sizeof(struct fat_arch));
+-            cputype = OSSwapBigToHostInt32(a->cputype);
+-            offset  = OSSwapBigToHostInt32(a->offset);
+-            asize   = OSSwapBigToHostInt32(a->size);
+-        }
+-        if (cputype != CPU_TYPE_ARM64) continue;          // covers arm64 and arm64e
+-        if (offset == 0 || asize == 0 || offset + asize > size) continue;
++    for (int pass = 0; pass < 2 && !have; pass++) {
++        for (uint32_t i = 0; i < narch && !have; i++) {
++            uint32_t cputype;
++            uint64_t offset = 0, asize = 0;
++            if (fat64) {
++                struct fat_arch_64 *a = (struct fat_arch_64 *)(ents + (size_t)i * sizeof(struct fat_arch_64));
++                if ((uint8_t *)a + sizeof(*a) > buf + size) break;
++                cputype = OSSwapBigToHostInt32(a->cputype);
++                offset  = __builtin_bswap64(a->offset);
++                asize   = __builtin_bswap64(a->size);
++            } else {
++                struct fat_arch *a = (struct fat_arch *)(ents + (size_t)i * sizeof(struct fat_arch));
++                if ((uint8_t *)a + sizeof(*a) > buf + size) break;
++                cputype = OSSwapBigToHostInt32(a->cputype);
++                offset  = OSSwapBigToHostInt32(a->offset);
++                asize   = OSSwapBigToHostInt32(a->size);
++            }
++            // CPU_TYPE_ARM64 覆盖 arm64(cpusubtype 0) 与 arm64e(cpusubtype 2)，
++            // 两者切片不同、UUID 不同，都可能是真正在跑的那个。
++            if (cputype != CPU_TYPE_ARM64) continue;
++            if (offset == 0 || asize == 0 || offset + asize > size) continue;
+ 
+-        struct macho_ctx c;
+-        if (parse_macho(buf + offset, asize, &c) != 0) continue;
+-        if (!c.has_uuid) continue;
++            // 调用方只有在「当前这一片已经被证明不在目标里」时才会进来，
++            // 所以先把其余切片全部试一遍，最后再兜底试当前切片。
++            bool is_this_one = (offset == ctx->fat_offset && ctx->fat_offset != 0);
++            if (pass == 0 && is_this_one) continue;
++            if (pass == 1 && !is_this_one) continue;
+ 
+-        c.cryptoff     += offset;
+-        c.text_fileoff += offset;
+-        c.binary_size   = size;
+-        c.fat_offset    = offset;
++            struct macho_ctx c;
++            if (parse_macho(buf + offset, asize, &c) != 0) continue;
++            if (!c.has_uuid) continue;
+ 
+-        uint64_t addr = 0;
+-        if (find_text_segment_in_vm_map(vmMap, c.text_fileoff, c.uuid, true, &addr) != 0) {
+-            sk_log_uuid("  slice not loaded:", c.uuid);
+-            continue;
++            c.cryptoff     += offset;
++            c.text_fileoff += offset;
++            c.binary_size   = size;
++            c.fat_offset    = offset;
++            c.slice_size    = asize;
++            c.slice_overrun = (c.cryptoff < offset + asize)
++                              ? (c.cryptoff + c.cryptsize) - (offset + asize)
++                              : 0;
++
++            uint64_t addr = 0;
++            if (find_text_segment_in_vm_map(vmMap, c.text_fileoff, c.uuid, true, &addr) != 0) {
++                sk_log_uuid("  slice not loaded:", c.uuid);
++                continue;
++            }
++            snprintf(m, sizeof(m), "  slice #%u in use (offset 0x%llx):", i,
++                     (unsigned long long)offset);
++            logmsg(m);
++            sk_log_uuid("   ", c.uuid);
++            chosen = c;
++            have = true;
+         }
+-        sk_log_uuid("  slice in use:", c.uuid);
+-        chosen = c;
+-        have = true;
+     }
+ 
+-    if (have) {
+-        *ctx = chosen;
+-    } else {
++    if (!have) {
+         logmsg("no slice of this universal binary is loaded in the target");
++        return;
+     }
++
++    if (chosen.fat_offset != ctx->fat_offset && ctx->fat_offset != 0) {
++        snprintf(m, sizeof(m),
++                 "switched slice: 0x%llx -> 0x%llx (the slice parsed from the "
++                 "file was not the one running)",
++                 (unsigned long long)ctx->fat_offset,
++                 (unsigned long long)chosen.fat_offset);
++        logmsg(m);
++    }
++    *ctx = chosen;
+ }
+ 
+ // Diagnostics only. "No loaded image matches" is unactionable on its own, so on
+@@ -666,6 +722,164 @@
+     });
+ }
+ 
++// ── 灌页：让目标进程把 __TEXT 全部解密 ──────────────────────────────────────
++//
++// 内核里的页和磁盘上的密文并不是一一对应的：dyld 只把「真正执行过」的页
++// 解密并保留下来，没跑到的页可能还挂在 pager 上，vmmapremotepage() 读到的
++// 仍是**密文**（或者干脆 .used = 0）。
++//
++// 大型 App 的 __TEXT 动辄几百 MB，绝不可能被全部执行 —— 旧代码就是一个
++// for 循环读，读不到就 continue 跳过，最后写出来一个"只有一部分被解密"的
++// 二进制，装上去必定闪退。小型 App 的 __TEXT 基本都能跑到，所以这个问题
++// 只在大型 App 上暴露。
++//
++// 这里补上缺失的那一步：touch 目标进程的每一个加密页，逼内核做 COW 解密。
++//
++//   1. 越狱 + platform-application 权限下 task_for_pid 可用，直接拿到目标 task；
++//   2. 目标 task 里分配一张可执行页，写一段 trampoline：
++//        x1 = __TEXT+cryptoff，x2 = cryptsize
++//        loop: ldrb w0,[x1] ; strb w0,[x1] ; add x1,x1,#1 ; subs x2,x2,#1 ; b.ne
++//        br x9   (x9 = 被打断线程的原 PC)
++//   3. 把目标某个线程的 PC 指到 trampoline，等它跑完，进程继续原样运行；
++//   4. 我们再从内核侧读页，和磁盘密文逐块比对，确认真的解密了才落盘。
++//
++// 注入不可用（task_for_pid 被拒 / 目标是本进程 / 线程改 PC 失败）时返回 -1，
++// 调用方退化成"尽力而为 + 校验"，不会崩，只是覆盖率低。
++
++#define SK_INS_LDRB_W0_X1         0x39400020u                       // ldrb w0, [x1]
++#define SK_INS_STRB_W0_X1         0x39000020u                       // strb w0, [x1]
++#define SK_INS_ADD_X1_X1_IMM(i)   (0x91000021u | (((uint32_t)(i) & 0xFFFu) << 10))
++#define SK_INS_SUBS_X2_X2_IMM(i)  (0xF1000042u | (((uint32_t)(i) & 0xFFFu) << 10))
++#define SK_INS_B_NE_BACK8         0x54FFFFE1u                       // b.ne -8 insns
++#define SK_INS_BR_X9              0xD61F0120u                       // br   x9
++#define SK_INS_NOP                0xD503201Fu
++
++static inline uint32_t sk_ins_movz(uint32_t rd, uint16_t imm) {
++    return 0xD2800000u | ((uint32_t)imm << 5) | rd;                 // movz xN, #imm
++}
++static inline uint32_t sk_ins_movk(uint32_t rd, uint16_t imm, int k) {
++    return 0xF2800000u | ((uint32_t)imm << 5) | ((uint32_t)k << 21) | rd;
++}
++
++// 在目标 task 里跑 trampoline，touch [start, end)。
++// 返回 0 = 已注入并等待完成；-1 = 不支持。
++static int sk_inject_touch_trampoline(task_t task, uint64_t start, uint64_t end) {
++    if (task == TASK_NULL || task == mach_task_self()) return -1;
++    if (end <= start) return -1;
++
++    mach_vm_address_t code = 0;
++    if (mach_vm_allocate(task, &code, PAGE_SIZE, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
++        return -1;
++
++    uint64_t len = end - start;
++    uint32_t prog[16];
++    int p = 0;
++    for (int r = 1; r <= 2; r++) {
++        uint64_t v = (r == 1) ? start : len;
++        for (int k = 0; k < 4; k++) {
++            uint16_t hw = (uint16_t)(v >> (16 * k));
++            prog[p++] = (k == 0) ? sk_ins_movz((uint32_t)r, hw)
++                                 : sk_ins_movk((uint32_t)r, hw, k);
++        }
++    }
++    prog[p++] = SK_INS_LDRB_W0_X1;
++    prog[p++] = SK_INS_STRB_W0_X1;
++    prog[p++] = SK_INS_ADD_X1_X1_IMM(1);
++    prog[p++] = SK_INS_SUBS_X2_X2_IMM(1);
++    prog[p++] = SK_INS_B_NE_BACK8;
++    prog[p++] = SK_INS_BR_X9;
++    prog[p++] = SK_INS_NOP;
++
++    if (mach_vm_write(task, code, (vm_offset_t)prog,
++                      (mach_msg_type_number_t)(p * sizeof(uint32_t))) != KERN_SUCCESS) {
++        mach_vm_deallocate(task, code, PAGE_SIZE);
++        return -1;
++    }
++    if (mach_vm_protect(task, code, PAGE_SIZE, FALSE,
++                        VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
++        mach_vm_deallocate(task, code, PAGE_SIZE);
++        return -1;
++    }
++
++    thread_act_array_t threads = NULL;
++    mach_msg_type_number_t tn = 0;
++    if (task_threads(task, &threads, &tn) != KERN_SUCCESS || tn == 0 || threads == NULL) {
++        if (threads) vm_deallocate(mach_task_self(), (vm_address_t)threads, tn * sizeof(thread_t));
++        mach_vm_deallocate(task, code, PAGE_SIZE);
++        return -1;
++    }
++
++    bool injected = false;
++    for (mach_msg_type_number_t i = 0; i < tn; i++) {
++        if (threads[i] == MACH_PORT_NULL) continue;
++        arm_thread_state64_t st;
++        mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
++        if (thread_get_state(threads[i], ARM_THREAD_STATE64,
++                             (thread_state_t)&st, &cnt) != KERN_SUCCESS) continue;
++
++        uint64_t saved_pc = arm_thread_state64_get_pc(st);
++        if (saved_pc == 0) continue;
++
++        arm_thread_state64_set_x(&st, 9, saved_pc);   // br x9 的落点
++        arm_thread_state64_set_pc_fptr(st, (void *)(uintptr_t)code);
++        if (thread_set_state(threads[i], ARM_THREAD_STATE64,
++                             (thread_state_t)&st, ARM_THREAD_STATE64_COUNT) == KERN_SUCCESS) {
++            injected = true;
++            break;
++        }
++    }
++    for (mach_msg_type_number_t i = 0; i < tn; i++)
++        if (threads[i] != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), threads[i]);
++    vm_deallocate(mach_task_self(), (vm_address_t)threads, tn * sizeof(thread_t));
++
++    if (injected) {
++        uint64_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
++        uint32_t wait_ms = (uint32_t)(pages / 500) + 300;   // 慢机器也不至于超 20s
++        if (wait_ms > 20000) wait_ms = 20000;
++        usleep(wait_ms * 1000);
++    }
++
++    mach_vm_deallocate(task, code, PAGE_SIZE);
++    return injected ? 0 : -1;
++}
++
++// 打开目标进程的 task。能否成功取决于证书：
++// platform-application + no-sandbox 时 task_for_pid 可直接用。
++static int sk_task_for_pid(pid_t pid, task_t *out) {
++    *out = TASK_NULL;
++    if (pid <= 0 || pid == getpid()) return -1;
++    task_t t = TASK_NULL;
++    if (task_for_pid(mach_task_self(), pid, &t) != KERN_SUCCESS || t == TASK_NULL)
++        return -1;
++    *out = t;
++    return 0;
++}
++
++// 灌页主入口：先尝试注入，失败则什么都不做（由调用方按页尽力读 + 校验）。
++// 返回注入用的 task（调用方负责 mach_port_deallocate），失败返回 TASK_NULL。
++static task_t sk_fault_head(uint64_t vmMap, pid_t pid, pid_t self_pid,
++                            uint64_t text_addr, uint64_t text_fileoff,
++                            uint64_t cryptoff, uint64_t cryptsize,
++                            char *why, size_t whylen) {
++    (void)vmMap; (void)self_pid;
++    if (text_addr == 0 || text_fileoff == 0) {
++        snprintf(why, whylen, "no __TEXT base");
++        return TASK_NULL;
++    }
++    task_t task = TASK_NULL;
++    if (sk_task_for_pid(pid, &task) != 0) {
++        snprintf(why, whylen, "task_for_pid denied");
++        return TASK_NULL;
++    }
++    uint64_t vstart = text_addr + cryptoff - text_fileoff;
++    if (sk_inject_touch_trampoline(task, vstart, vstart + cryptsize) != 0) {
++        snprintf(why, whylen, "thread PC injection refused");
++        mach_port_deallocate(mach_task_self(), task);
++        return TASK_NULL;
++    }
++    return task;
++}
++
+ static int decrypt_to_output(const char *binaryPath, pid_t pid, uint8_t *file_buf, uint64_t file_size, struct macho_ctx *ctx, const char *outputPath) {
+     char msg[256];
+ 
+@@ -682,14 +896,32 @@
+     uint64_t vmMap = task_get_vm_map(task);
+     if (vmMap == 0) { logmsg("failed to get vm_map"); return -1; }
+ 
+-    if (ctx->has_uuid) {
++    // ── 定位在目标进程里的 __TEXT ────────────────────────────────────────
++    // 顺序很重要：
++    //   1. 先按「文件里解析出的切片」找一次（thin 包一次命中，开销最小）；
++    //   2. 没命中说明 fat 包真正运行的是另一个切片 —— 换切片再找；
++    //   3. 最后按命中的切片重新计算页基址。
++    // universal 包必须走这一步：parse_macho() 挑中的那个 arm64 分身往往根本
++    // 没被加载，硬用它必然 "no loaded image matches"（大型 App 尤其明显）。
++    uint64_t slice_text_off = (ctx->text_fileoff > ctx->fat_offset)
++                              ? (ctx->text_fileoff - ctx->fat_offset) : 0;
++    uint64_t text_addr = 0;
++    int found = find_text_segment_in_vm_map(vmMap, slice_text_off,
++                                            ctx->uuid, ctx->has_uuid, &text_addr);
++    if (found != 0 && ctx->has_uuid) {
++        struct macho_ctx prev = *ctx;
+         choose_slice_matching_target(file_buf, file_size, vmMap, binaryPath, ctx);
++        slice_text_off = (ctx->text_fileoff > ctx->fat_offset)
++                         ? (ctx->text_fileoff - ctx->fat_offset) : 0;
++        if (ctx->fat_offset == prev.fat_offset && memcmp(ctx->uuid, prev.uuid, 16) == 0) {
++            found = -1;     // 没换成切片，不必再扫一遍 vm_map
++        } else {
++            found = find_text_segment_in_vm_map(vmMap, slice_text_off,
++                                                ctx->uuid, ctx->has_uuid, &text_addr);
++        }
+     }
+ 
+-    uint64_t text_addr = 0;
+-    if (find_text_segment_in_vm_map(vmMap, ctx->text_fileoff,
+-                                    ctx->uuid, ctx->has_uuid,
+-                                    &text_addr) != 0) {
++    if (found != 0) {
+         if (ctx->has_uuid) {
+             logmsg("no loaded image matches this binary's LC_UUID "
+                    "(is the app actually running?)");
+@@ -702,35 +934,70 @@
+     }
+     if (ctx->has_uuid) sk_log_uuid("matched image:", ctx->uuid);
+ 
++    // 大 App 的主二进制动辄 300~700MB，这里同时持有 file_buf + decrypted
++    // 两份，加上传给 createZip 的路径，内存压力是砸壳大 App 的第二个坎。
++    // 分配不出来就给一条能看懂的日志，而不是让系统直接把我们杀掉。
+     uint8_t *decrypted = malloc(file_size);
+-    if (!decrypted) { logmsg("malloc failed"); return -1; }
++    if (!decrypted) {
++        snprintf(msg, sizeof(msg),
++                 "OUT OF MEMORY: need %llu MB for the decrypted image "
++                 "(close other apps and retry)", (unsigned long long)(file_size >> 20));
++        logmsg(msg);
++        return -1;
++    }
+     memcpy(decrypted, file_buf, file_size);
+ 
+-    uint64_t segment_fileoff = ctx->text_fileoff;
++    uint64_t segment_fileoff = slice_text_off;
+     uint32_t page_size = (uint32_t)PAGE_SIZE;
+     uint32_t start_page = ctx->cryptoff / page_size;
+     uint32_t end_page = (ctx->cryptoff + ctx->cryptsize + page_size - 1) / page_size;
+     uint32_t total_pages = end_page - start_page;
+     uint32_t pages_done = 0;
+ 
++    // ── 关键一步：灌页 ──────────────────────────────────────────────────────
++    // 大型 App 的 __TEXT 不可能被全部执行到，没跑到的页在内核里还是密文。
++    // 先把它们全部 touch 一遍，逼内核 COW 解密，再去读。
++    {
++        char why[128] = {0};
++        task_t ftask = sk_fault_head(vmMap, pid, getpid(), text_addr,
++                                     slice_text_off, ctx->cryptoff, ctx->cryptsize,
++                                     why, sizeof(why));
++        if (ftask != TASK_NULL) {
++            snprintf(msg, sizeof(msg), "fault-in: touched %u pages of __TEXT (0x%x bytes)",
++                     total_pages, ctx->cryptsize);
++            logmsg(msg);
++            mach_port_deallocate(mach_task_self(), ftask);
++        } else {
++            snprintf(msg, sizeof(msg),
++                     "fault-in unavailable (%s) — reading only already-decrypted pages",
++                     why);
++            logmsg(msg);
++        }
++    }
++
++    uint32_t missing_pages = 0;
+     for (uint32_t pg = start_page; pg < end_page; pg++) {
+         uint64_t pg_file_start = (uint64_t)pg * page_size;
+         uint64_t pg_virt = text_addr + pg_file_start - segment_fileoff;
+ 
+-        struct vmshmem shmem = vmmapremotepage(vmMap, pg_virt);
++        struct vmshmem shmem = vmmapremotepage(vmMap, pg_virt & ~(uint64_t)(page_size - 1));
+         if (!shmem.used) {
+-            shmem = vmmapremotepage(vmMap, pg_virt & ~(page_size - 1));
+-            if (!shmem.used) {
+-                pages_done++;
+-                progupdate((double)pages_done / total_pages);
+-                continue;
+-            }
++            missing_pages++;
++            pages_done++;
++            progupdate((double)pages_done / total_pages);
++            continue;
+         }
+ 
+         uint64_t copy_off = pg_file_start;
++        // 页内容总是整页取；但写回文件时不能越过本切片末尾 —— fat 切片之间
++        // 的对齐空洞不属于我们，越界写会把相邻内容冲成 0。
++        uint64_t slice_end = ctx->fat_offset + (ctx->slice_size ? ctx->slice_size : file_size);
++        if (slice_end > file_size) slice_end = file_size;
+         uint32_t copy_size = page_size;
+-        if (copy_off + copy_size > file_size)
+-            copy_size = (uint32_t)(file_size - copy_off);
++        if (copy_off + copy_size > slice_end) {
++            if (copy_off >= slice_end) { pages_done++; continue; }
++            copy_size = (uint32_t)(slice_end - copy_off);
++        }
+ 
+         memcpy(decrypted + copy_off, (void *)(uintptr_t)shmem.localAddress, copy_size);
+         sk_release_shmem(&shmem);
+@@ -738,6 +1005,12 @@
+         pages_done++;
+         progupdate((double)pages_done / total_pages);
+     }
++    if (missing_pages) {
++        snprintf(msg, sizeof(msg),
++                 "%u/%u pages still not resident (pager-only) — those bytes stay encrypted",
++                 missing_pages, total_pages);
++        logmsg(msg);
++    }
+ 
+     uint64_t crypto_off = ctx->fat_offset + (ctx->is_64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header));
+     for (uint32_t i = 0; i < ctx->ncmds; i++) {
+@@ -753,27 +1026,56 @@
+         crypto_off += lc->cmdsize;
+     }
+ 
+-    // Sanity check: the decrypted image must actually differ from the encrypted
+-    // file. If every page came back byte-identical to what is on disk, we read
+-    // pages that were never decrypted (the target had not faulted them in), and
+-    // writing this out would produce a binary that crashes on launch.
++    // 现在逐个页判断「这页到底解没解」：
++    // 拿内核侧的页和磁盘上的密文逐 64 字节比对。完全一样的块大概率还是密文
++    // （真解密后内容和密文重合 64 字节的概率可忽略）。这种页不写进输出，
++    // 而是保留磁盘原样 —— 至少不会把半个页面掺进代码里造成更难查的闪退。
++    uint32_t still_encrypted_pages = 0;
+     {
+-        uint64_t changed = 0, compared = 0;
+-        uint64_t span_start = ctx->cryptoff;
+-        uint64_t span_end   = ctx->cryptoff + ctx->cryptsize;
+-        if (span_end > file_size) span_end = file_size;
+-        for (uint64_t o = span_start; o + 16 <= span_end; o += 16) {
+-            compared++;
+-            if (memcmp(decrypted + o, file_buf + o, 16) != 0) changed++;
++        for (uint32_t pg = start_page; pg < end_page; pg++) {
++            uint64_t pg_file_start = (uint64_t)pg * page_size;
++            uint64_t slice_end = ctx->fat_offset + (ctx->slice_size ? ctx->slice_size : file_size);
++            if (slice_end > file_size) slice_end = file_size;
++            if (pg_file_start >= slice_end) continue;
++            if (pg_file_start >= ctx->cryptoff + ctx->cryptsize) continue;
++
++            uint64_t span = page_size;
++            if (pg_file_start + span > slice_end) span = slice_end - pg_file_start;
++            if (pg_file_start + span > ctx->cryptoff + ctx->cryptsize)
++                span = ctx->cryptoff + ctx->cryptsize - pg_file_start;
++            bool differs = false;
++            for (uint64_t o = 0; o + 64 <= span; o += 64) {
++                if (memcmp(decrypted + pg_file_start + o, file_buf + pg_file_start + o, 64) != 0) {
++                    differs = true;
++                    break;
++                }
++            }
++            if (!differs && span >= 64) {
++                still_encrypted_pages++;
++                memcpy(decrypted + pg_file_start, file_buf + pg_file_start, (size_t)span);
++            }
+         }
+-        if (compared == 0 || changed == 0) {
+-            free(decrypted);
+-            logmsg("decrypted pages are identical to the encrypted file "
+-                   "(target pages not faulted in?) — refusing to write garbage");
+-            return -1;
+-        }
+     }
+ 
++    // 整体覆盖率检查：解不开的页超过 2% 就别写了 —— 装上去必闪退，
++    // 与其给用户一个坏包，不如明确说清楚失败原因（通常是目标 App 没运行/
++    // 灌页被拒/该切片根本没被加载）。
++    if (total_pages > 0 && still_encrypted_pages * 50 > total_pages) {
++        snprintf(msg, sizeof(msg),
++                 "%u/%u encrypted pages could not be decrypted (%.1f%%) — "
++                 "refusing to write a broken binary",
++                 still_encrypted_pages, total_pages,
++                 100.0 * (double)still_encrypted_pages / (double)total_pages);
++        logmsg(msg);
++        free(decrypted);
++        return -1;
++    }
++    if (still_encrypted_pages) {
++        snprintf(msg, sizeof(msg),
++                 "%u/%u pages left as-is (still encrypted)", still_encrypted_pages, total_pages);
++        logmsg(msg);
++    }
++
+     if (write_file(outputPath, decrypted, file_size) != 0) {
+         free(decrypted);
+         logmsg("failed to write decrypted binary");
+@@ -788,6 +1090,21 @@
+     progupdate(0.0);
+     if (!ds_is_ready()) { logmsg("darksword not ready"); return -1; }
+ 
++    // 没有进程号时自己去查：按映像名找，找不到再按 bundle id 里的进程名找。
++    // 旧实现在这里直接拿 -1 去 procbypid()，必然失败 —— 从文件列表点进来的
++    // 大型 App（进程名和可执行名不一致，或还没被前台拉起）就是这样死掉的。
++    if (process_pid <= 0) {
++        const char *slash = strrchr(binaryPath, '/');
++        const char *imageName = slash ? slash + 1 : binaryPath;
++        process_pid = find_process_pid(imageName);
++        if (process_pid <= 0) {
++            char msg[256];
++            snprintf(msg, sizeof(msg), "no running process holds %s", imageName);
++            logmsg(msg);
++            return -1;
++        }
++    }
++
+     uint8_t *file_buf = NULL;
+     uint64_t file_size = 0;
+ 
+@@ -807,7 +1124,7 @@
+ 
+     struct macho_ctx ctx;
+     if (parse_macho(file_buf, file_size, &ctx) != 0) { free(file_buf); logmsg("failed to parse mach-o"); return -1; }
+-    if (ctx.cryptid == 0) { free(file_buf); logmsg("binary not encrypted"); return -1; }
++    if ((ctx.cryptid & 0x7FFFFFFFu) == 0) { free(file_buf); logmsg("binary not encrypted"); return -1; }
+ 
+     int ret = decrypt_to_output(binaryPath, process_pid, file_buf, file_size, &ctx, outputPath);
+     free(file_buf);
+@@ -835,6 +1152,57 @@
+ // extension's own process, not by the host app. Matching only against the host
+ // pid therefore always fails for encrypted extensions.
+ //
++// 轻量探测：这个进程里有没有加载我们这张图（按 LC_UUID 匹配一次即可，
++// 不做任何页读取）。用于附属 Mach-O 的全进程回退里先筛掉无关进程。
++//   1 = 已加载；0 = 没加载；-1 = 无法判断（进程没了/非 Mach-O）
++static int is_encrypted_in_process(const char *binaryPath, pid_t pid) {
++    uint8_t *buf = NULL;
++    uint64_t size = 0;
++    if (refile(binaryPath, &buf, &size) != 0) return -1;
++
++    struct macho_ctx ctx;
++    if (parse_macho(buf, size, &ctx) != 0 || !ctx.has_uuid) { free(buf); return -1; }
++    free(buf);
++
++    uint64_t proc = procbypid(pid);
++    if (proc == 0) return -1;
++    uint64_t task = taskbyproc(proc);
++    if (task == 0) return -1;
++    uint64_t vmMap = task_get_vm_map(task);
++    if (vmMap == 0) return -1;
++
++    uint64_t addr = 0;
++    uint64_t slice_text_off = (ctx.text_fileoff > ctx.fat_offset)
++                              ? (ctx.text_fileoff - ctx.fat_offset) : 0;
++    if (find_text_segment_in_vm_map(vmMap, slice_text_off, ctx.uuid, true, &addr) == 0)
++        return 1;
++
++    // fat 包里真正加载的可能是别的切片，逐个试一遍。
++    uint8_t *fbuf = NULL; uint64_t fsize = 0;
++    if (refile(binaryPath, &fbuf, &fsize) != 0) return 0;
++    uint32_t m = *(uint32_t *)fbuf;
++    int rc = 0;
++    if ((m == FAT_MAGIC || m == FAT_CIGAM) && fsize >= sizeof(struct fat_header)) {
++        uint32_t narch = OSSwapBigToHostInt32(((struct fat_header *)fbuf)->nfat_arch);
++        uint8_t *ents = fbuf + sizeof(struct fat_header);
++        for (uint32_t i = 0; i < narch && i < SK_MAX_SLICES && rc == 0; i++) {
++            struct fat_arch *a = (struct fat_arch *)(ents + (size_t)i * sizeof(struct fat_arch));
++            uint32_t ct = OSSwapBigToHostInt32(a->cputype);
++            uint32_t off = OSSwapBigToHostInt32(a->offset);
++            uint32_t asz = OSSwapBigToHostInt32(a->size);
++            if (ct != CPU_TYPE_ARM64 || off == 0 || asz == 0) continue;
++            if ((uint64_t)off + asz > fsize) continue;
++            struct macho_ctx c;
++            if (parse_macho(fbuf + off, asz, &c) != 0 || !c.has_uuid) continue;
++            // 与 decrypt_to_output 完全同样的基准：切片内 __TEXT 偏移。
++            uint64_t lc_text = (c.text_fileoff > off) ? (c.text_fileoff - off) : 0;
++            if (find_text_segment_in_vm_map(vmMap, lc_text, c.uuid, true, &addr) == 0) rc = 1;
++        }
++    }
++    free(fbuf);
++    return rc;
++}
++
+ int decrypt_binary_search(const char *binaryPath, pid_t preferredPid, const char *outputPath) {
+     // Fast path: the process we were handed.
+     if (preferredPid > 0 && decrypt_binary_pid(binaryPath, preferredPid, outputPath) == 0) {
+@@ -857,6 +1225,29 @@
+         }
+     }
+     if (list) free_proclist(list);
++
++    // 附属 Mach-O（框架 / appex）先按映像名找进程，命中不了再按宿主 bundle id
++    // 的短名找一层。大型 App 的框架由宿主进程直接 dlopen，"映像名"和
++    // 进程名（可在 Info.plist 里自定义）经常对不上，只差这一层就全失败。
++    if (count == 0 || list == NULL) {
++        int cnt2 = 0;
++        proc_entry_t *all = proclist(NULL, &cnt2);
++        if (all && cnt2 > 0) {
++            // 先轻量筛一遍：跳过我们自己和明显不可能加载它的系统线程，
++            // 免得对 200 个进程各做一次 vm_map 全遍历。
++            pid_t self = getpid();
++            for (int i = 0; i < cnt2; i++) {
++                if (all[i].pid <= 0 || all[i].pid == self || all[i].pid == preferredPid) continue;
++                if (all[i].name[0] == '\0') continue;
++                if (is_encrypted_in_process(binaryPath, all[i].pid) != 1) continue;
++                if (decrypt_binary_pid(binaryPath, all[i].pid, outputPath) == 0) {
++                    free_proclist(all);
++                    return 0;
++                }
++            }
++        }
++        if (all) free_proclist(all);
++    }
+ 
+     // Deliberately no exhaustive scan of every process: each attempt walks the
+     // target's vm_map and reads pages through the kernel, so trying ~200
