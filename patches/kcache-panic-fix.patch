@@ -18,7 +18,7 @@
          [defaults setObject:@(resolvedt1szboot) forKey:offkey("t1sz_boot")];
          [defaults setObject:@(resolvedt1szboot) forKey:@"lara.t1sz_boot"];
      }
-@@ -552,35 +556,625 @@
+@@ -552,35 +556,742 @@
  
  
  // ─────────────────────────────────────────────────────────────────────────────
@@ -88,6 +88,110 @@
 +    return false;
 +}
 +
++// 某个偏移处的 LZFSE 块头：bvx2/bvx$ + n_raw(u32 LE) + n_literals(u32 LE)。
++// kernelcache 的 payload 就是这种布局，最终由内核里的 LZFSE 解码器消费，
++// 全程只在本进程内存里，不碰任何内核对象。
++static bool kc_lzfse_header(NSData *d, uint64_t at, uint64_t limit,
++                            uint64_t *payloadOff, uint64_t *nraw) {
++    if (payloadOff) *payloadOff = 0;
++    if (nraw) *nraw = 0;
++    if (!d || at + 16 > d.length) return false;
++    if (limit == 0 || at + limit > d.length) limit = d.length - at;
++
++    const uint8_t *p = d.bytes;
++    uint64_t scan_end = at + limit;
++    if (scan_end > d.length) scan_end = d.length;
++    for (uint64_t i = at; i + 16 <= scan_end; i++) {
++        if (p[i] != 0x62 || p[i+1] != 0x76 || p[i+2] != 0x78) continue;
++
++        uint64_t hdr = 4 + ((p[i+3] & 0x8) ? 4 : 0);   // bvx2 / bvx$ 标记
++        uint32_t rawlen = 0, nlit = 0;
++        if (i + hdr + 8 > d.length) return false;
++        memcpy(&rawlen, p + i + hdr, 4);
++        memcpy(&nlit,  p + i + hdr + 4, 4);
++
++        uint64_t hdrlen = (uint64_t)nlit * 2;         // 字面量区是两字节/符号
++        if (rawlen == 0 || nlit == 0) continue;
++        if (hdrlen > (64ull << 20)) continue;
++        if (i + hdr + 8 + hdrlen > d.length) continue;
++
++        if (payloadOff) *payloadOff = i;
++        if (nraw) *nraw = rawlen;
++        return true;
++    }
++    return false;
++}
++
++// 在 DER 包装里按 ASN.1 逐层向下找第一个 OCTET STRING / 大段内容，
++// 交给 kc_lzfse_header() 判断是不是压缩流。
++// 真实 IM4P 的骨架（iPhone15,4 / 17.5.1 实测）：
++//   30 84 <len> 16 04 "IM4P" 16 04 "krnl" 16 1f "<version>" 04 84 <len> <payload>
++//   └ payload 起手就是 bvx2 LZFSE 块。
++static bool kc_der_find_payload(NSData *d, uint64_t *off, uint64_t *nraw) {
++    if (off) *off = 0;
++    if (nraw) *nraw = 0;
++    if (!d || d.length < 128) return false;
++
++    const uint8_t *p = d.bytes;
++    uint64_t pos = 0, len = 0;
++
++    // 外层 SEQUENCE
++    if (p[0] != 0x30) return false;
++    uint8_t b = p[1];
++    if (b & 0x80) {
++        uint8_t n = b & 0x7f;
++        if (n == 0 || n > 8 || (uint64_t)2 + n > d.length) return false;
++        for (uint8_t i = 0; i < n; i++) len = (len << 8) | p[2 + i];
++        pos = 2 + n;
++    } else {
++        len = b;
++        pos = 2;
++    }
++    if (len < 64 || pos + len > d.length) return false;
++
++    uint64_t end = pos + len;
++
++    // 逐个 TLV 扫；遇到长度够大的 0x04（或再套一层 0x30）就往下钻
++    for (int depth = 0; depth < 4 && pos + 2 <= end; depth++) {
++        while (pos + 2 <= end) {
++            uint8_t tag = p[pos];
++            uint8_t lb = p[pos + 1];
++            uint64_t clen = 0, cpos = pos + 2;
++            if (lb & 0x80) {
++                uint8_t n = lb & 0x7f;
++                if (n == 0 || n > 8 || cpos + n > end) return false;
++                for (uint8_t i = 0; i < n; i++) clen = (clen << 8) | p[cpos + i];
++                cpos += n;
++            } else {
++                clen = lb;
++            }
++            if (cpos + clen > end) return false;
++
++            if (clen > 4096 && (tag == 0x04 || tag == 0xA0 || tag == 0x30 || tag == 0xA4)) {
++                if (kc_lzfse_header(d, cpos, clen, off, nraw)) return true;
++                if (tag == 0x04) return false;        // 已是最大的一段，不是压缩流
++                pos = cpos; end = cpos + clen;        // 继续往内层扫
++                break;
++            }
++            pos = cpos + clen;
++        }
++    }
++    return false;
++}
++
++// 是否像一份能交给 xpf 的 kernelcache：
++//   裸 Mach-O / 起手就是 LZFSE 流 / IM4P·IMG4 包装（内层 LZFSE）
++static bool kc_file_ok_data(NSData *d) {
++    if (!d || d.length < 0x10000) return false;
++    if (kc_has_macho_header(d.bytes, d.length)) return true;
++
++    uint64_t off = 0, nraw = 0;
++    if (kc_lzfse_header(d, 0, 4096, &off, &nraw)) return true;
++    if (kc_der_find_payload(d, &off, &nraw)) return true;
++
++    return false;
++}
++
 +static bool kc_img4_is_valid(NSData *img, bool *complete);
 +
 +// IM4P / IMG4 的 DER 包装。真正的 Mach-O 在里面，xpf 自己能穿过去，
@@ -108,18 +212,25 @@
 +
 +    struct stat st;
 +    if (fstat(fd, &st) != 0) { close(fd); return false; }
++
 +    bool ok = false;
 +
 +    if (st.st_size >= 0x100000) {
-+        uint8_t head[0x8000];
-+        ssize_t n = pread(fd, head, sizeof head, 0);
-+        if (n > 0) {
-+            ok = kc_has_macho_header(head, (size_t)n) ||
-+                 kc_looks_like_wrapper(head, (size_t)n);
++        // 整份读进内存：kernelcache 一般 16~60 MB，解压前/解压后都放得下。
++        // 只读 get 的话没法确认 DER 长度自洽（截断包最典型的症状）。
++        NSData *whole = st.st_size <= (160ll << 20)
++                      ? kc_pread(fd, 0, (uint64_t)st.st_size)
++                      : nil;
++        if (whole) {
++            ok = kc_file_ok_data(whole);
++        } else {
++            // 超大文件只做头部判断
++            uint8_t head[0x8000];
++            ssize_t n = pread(fd, head, sizeof head, 0);
++            if (n > 0) ok = kc_has_macho_header(head, (size_t)n);
 +        }
 +
-+        // 尾部也要看一眼：完整的 kernelcache 末尾一定有内容，
-+        // 而且不能被 0 填满（顺序下载中断的典型症状）。
++        // 尾部不能全是 0：0 填充是下载中断 / 空预分配文件的典型症状
 +        if (ok) {
 +            uint8_t tail[0x1000];
 +            off_t toff = st.st_size > (off_t)sizeof tail ? st.st_size - (off_t)sizeof tail : 0;
@@ -128,19 +239,6 @@
 +                size_t nz = 0;
 +                for (ssize_t i = 0; i < tn; i++) if (tail[i]) nz++;
 +                if (nz == 0) ok = false;
-+            }
-+        }
-+
-+        // 走包装器的话，必须连 DER 长度也自洽：
-+        // 截断的文件外层长度会大于实际文件，这里直接拒掉。
-+        if (ok && n > 0 && kc_looks_like_wrapper(head, (size_t)n)) {
-+            bool complete = false;
-+            NSData *whole = nil;
-+            if (st.st_size <= (128ll << 20)) {
-+                whole = kc_pread(fd, 0, (uint64_t)st.st_size);
-+            }
-+            if (whole) {
-+                ok = kc_img4_is_valid(whole, &complete) && complete;
 +            }
 +        }
 +    }
@@ -152,69 +250,86 @@
 +
 +// 顺序下载：不依赖 Range，也不依赖 libgrabkernel2 的 zip 随机读。
 +// 传 0 表示取消，返回已写入字节数；dlerr 非 0 表示失败。
-+static uint64_t kc_stream_download(NSString *url, NSString *dst, uint64_t maxbytes,
-+                                   volatile int *cancel, int *dlerr) {
-+    if (dlerr) *dlerr = 0;
-+    if (!url.length || !dst.length) { if (dlerr) *dlerr = 1; return 0; }
++// 从 url 的 start 字节开始读到末尾，边读边写 fd，最多 maxbytes。
++// 这条路径只用于"已经被 libgrabkernel2 验证过能下"的地址，所以直接接受
++// 200（不支持 Range 时服务器会忽略 Range 头返回整包）。
++// 另外：用同步的 NSURLSession 而不是 NSInputStream —— 后者在某些 CDN 上
++// 打不开（streamStatus 一直是 NotOpen，读到 0 字节）。
++static uint64_t kc_stream_url_to_fd(NSString *url, uint64_t start, int fd,
++                                    uint64_t maxbytes, int *err) {
++    if (err) *err = 0;
++    if (!url.length || fd < 0) { if (err) *err = 1; return 0; }
 +
-+    [NSFileManager.defaultManager removeItemAtPath:dst error:NULL];
-+    if (![NSFileManager.defaultManager createFileAtPath:dst contents:nil attributes:nil]) {
-+        if (dlerr) *dlerr = 2;
-+        return 0;
++    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
++    req.timeoutInterval = 30;
++    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
++    if (start) {
++        [req setValue:[NSString stringWithFormat:@"bytes=%llu-", start]
++   forHTTPHeaderField:@"Range"];
 +    }
 +
-+    NSInputStream *in = [NSInputStream inputStreamWithURL:[NSURL URLWithString:url]];
-+    if (!in) { if (dlerr) *dlerr = 3; return 0; }
-+    [in open];
++    __block uint64_t total = 0;
++    __block int code = 0;
 +
-+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:dst];
-+    if (!fh) { [in close]; if (dlerr) *dlerr = 4; return 0; }
-+
-+    const NSUInteger cap = 256 * 1024;
-+    uint8_t *buf = malloc(cap);
-+    if (!buf) { [fh closeFile]; [in close]; if (dlerr) *dlerr = 5; return 0; }
-+
-+    uint64_t total = 0;
-+    NSInteger idle = 0;
-+
-+    for (;;) {
-+        if (cancel && *cancel) { if (dlerr) *dlerr = -1; break; }
-+
-+        NSInteger n = [in read:buf maxLength:cap];
-+        if (n < 0) {
-+            SKLog(@"(kc) stream read error: %s\n",
-+                  in.streamError.localizedDescription.UTF8String);
-+            if (dlerr) *dlerr = 6;
-+            break;
++    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++    NSURLSessionTask *task =
++        [NSURLSession.sharedSession dataTaskWithRequest:req
++                                     completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
++        if (!d.length) {
++            if (e) SKLog(@"(kc) stream error: %s\n", e.localizedDescription.UTF8String);
++            code = e ? 6 : 9;
++            dispatch_semaphore_signal(sem);
++            return;
 +        }
-+        if (n == 0) {
-+            // 正常的 0 是 EOF；但如果连接还开着却一直 0，就是卡死。
-+            if (in.streamStatus == NSStreamStatusAtEnd) break;
-+            if (++idle > 600) { if (dlerr) *dlerr = 7; break; }   // ~180s
-+            usleep(300 * 1000);
-+            continue;
++        if ([r isKindOfClass:NSHTTPURLResponse.class]) {
++            NSInteger sc = ((NSHTTPURLResponse *)r).statusCode;
++            if (start && sc == 206) {
++                // 正确：拿到的就是 start 开始的那段
++            } else if (start && sc == 200) {
++                // 服务器忽略了 Range，返回的是整包 —— 要把前面的部分吃掉
++                NSUInteger skip = (NSUInteger)MIN((uint64_t)d.length, start);
++                d = [d subdataWithRange:NSMakeRange(skip, d.length - skip)];
++            } else if (sc >= 400) {
++                SKLog(@"(kc) stream http %ld\n", (long)sc);
++                code = 400 + (int)(sc % 100);
++                dispatch_semaphore_signal(sem);
++                return;
++            }
 +        }
-+        idle = 0;
++        const uint8_t *p = d.bytes;
++        NSUInteger left = d.length;
++        while (left) {
++            ssize_t w = write(fd, p, left);
++            if (w <= 0) { code = 5; break; }
++            p += w; left -= (NSUInteger)w;
++            total += (uint64_t)w;
++            if (total > maxbytes) { code = 8; break; }
++        }
++        dispatch_semaphore_signal(sem);
++    }];
++    [task resume];
 +
-+        @autoreleasepool {
-+            [fh writeData:[NSData dataWithBytesNoCopy:buf length:(NSUInteger)n freeWhenDone:NO]];
-+        }
-+        total += (uint64_t)n;
-+
-+        if (total > maxbytes) { if (dlerr) *dlerr = 8; break; }
-+        if ((total & (64ull * 1024 * 1024)) < cap) {
-+            SKLog(@"(kc) stream: %.1f MB\n", (double)total / (1024.0 * 1024.0));
-+        }
++    // 大文件要等很久：分片等待，超时只报错不放弃进程
++    while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
++        ;
 +    }
 +
-+    free(buf);
-+    [fh closeFile];
-+    [in close];
-+
-+    if (total == 0 && dlerr && *dlerr == 0) *dlerr = 9;
++    if (code && err) *err = code;
 +    return total;
 +}
 +
++// 整包 IPSW 落地到临时目录，返回写入字节数。
++static uint64_t kc_stream_download(NSString *url, NSString *dst, uint64_t maxbytes, int *err) {
++    if (err) *err = 0;
++    [NSFileManager.defaultManager removeItemAtPath:dst error:NULL];
++    int fd = open(dst.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (fd < 0) { if (err) *err = 2; return 0; }
++
++    uint64_t got = kc_stream_url_to_fd(url, 0, fd, maxbytes, err);
++    close(fd);
++    if (!got) [NSFileManager.defaultManager removeItemAtPath:dst error:NULL];
++    return got;
++}
 +
 +// ── 流式 zip：整包 IPSW 可以到 8 GB，绝不整读 ──────────────────────────────
 +// 只顺序扫三处：EOCD（尾部 64 KB 内）、zip64 尾部记录、目标 central directory
@@ -443,6 +558,8 @@
 +    bool ok = true;
 +    uint64_t written = 0;
 +
++    // 17.x 之后 IPSW 里的 kernelcache 是 MPCO 压缩（内层 LZFSE）而不是加密，
++    // 所以这里不做任何"是不是密文"的判断，只判断解出来能不能用。
 +    if (ent.method == 0) {
 +        ok = kc_zip_copy_raw(fh, ent.csize, out);
 +    } else {
@@ -493,7 +610,7 @@
 +    if (ok) {
 +        uint64_t got = 0;
 +        ok = kc_file_ok(tmp.fileSystemRepresentation, &got);
-+        SKLog(@"(kc) zip entry -> %llu bytes inflate, %llu bytes on disk (%s)\n",
++        SKLog(@"(kc) zip entry -> %llu bytes out, %llu bytes on disk (%s)\n",
 +              written, got, ok ? "usable" : "rejected");
 +    }
 +
@@ -662,7 +779,7 @@
  static NSDictionary *fwgetjson(NSString *urlString) {
      NSURL *url = [NSURL URLWithString:urlString];
      if (!url) return nil;
-@@ -603,7 +1197,6 @@
+@@ -603,7 +1314,6 @@
      return [json isKindOfClass:NSDictionary.class] ? json : nil;
  }
  
@@ -670,7 +787,7 @@
  static NSString *fwurlfrom(NSDictionary *json, NSString *build) {
      for (NSDictionary *fw in json[@"firmwares"]) {
          if (![fw isKindOfClass:NSDictionary.class]) continue;
-@@ -615,19 +1208,6 @@
+@@ -615,19 +1325,6 @@
      return nil;
  }
  
@@ -690,7 +807,7 @@
  static NSString *kc_sysctl_string(const char *name) {
      char buf[128];
      memset(buf, 0, sizeof buf);
-@@ -638,10 +1218,9 @@
+@@ -638,10 +1335,9 @@
      return [NSString stringWithUTF8String:buf];
  }
  
@@ -702,7 +819,7 @@
      NSRange comma = [s rangeOfString:@","];
      if (comma.location == NSNotFound) return false;
  
-@@ -661,10 +1240,9 @@
+@@ -661,10 +1357,9 @@
      return true;
  }
  
@@ -714,7 +831,7 @@
      NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
      if ([s rangeOfCharacterFromSet:[alnum invertedSet]].location != NSNotFound) return false;
      if (![[NSCharacterSet decimalDigitCharacterSet]
-@@ -678,10 +1256,7 @@
+@@ -678,10 +1373,7 @@
      if (s.length) SKLog(@"(offs) hw.machine = %s (unexpected shape)\n", s.UTF8String);
  
      NSString *lib = getModelIdentifier();
@@ -726,7 +843,7 @@
      SKLog(@"(offs) no usable model identifier\n");
      return nil;
  }
-@@ -692,15 +1267,11 @@
+@@ -692,15 +1384,11 @@
      if (s.length) SKLog(@"(offs) kern.osversion = %s (unexpected shape)\n", s.UTF8String);
  
      NSString *lib = getBuild();
@@ -743,7 +860,7 @@
  static NSString *fwrunningurl(BOOL *isOTA) {
      NSString *model = kc_model();
      NSString *build = kc_build();
-@@ -726,39 +1297,12 @@
+@@ -726,39 +1414,12 @@
  }
  
  // ─────────────────────────────────────────────────────────────────────────────
@@ -785,7 +902,7 @@
  static NSString *kc_identity(void) {
      NSString *model = kc_model();
      NSString *build = kc_build();
-@@ -776,13 +1320,10 @@
+@@ -776,13 +1437,10 @@
                                                    error:NULL];
      have = [have stringByTrimmingCharactersInSet:
                  [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -799,7 +916,7 @@
          }
          return false;
      }
-@@ -796,8 +1337,22 @@
+@@ -796,8 +1454,22 @@
      [want writeToFile:meta atomically:YES encoding:NSUTF8StringEncoding error:NULL];
  }
  
@@ -823,7 +940,7 @@
  bool dlkcache(void) {
      NSString *outpath = kcpath();
      if (!outpath) {
-@@ -807,94 +1362,161 @@
+@@ -807,94 +1479,162 @@
  
      NSFileManager *fm = [NSFileManager defaultManager];
  
@@ -931,8 +1048,9 @@
 -                   attempt);
 +    // ── 来源 3a：libgrabkernel2 的 grab_kernelcache() ───────────────────
 +    SKLog(@"(offs) grab_kernelcache (Lara/libgrabkernel2)\n");
-+    if (grab_kernelcache(outpath) &&
-+        [fm fileExistsAtPath:outpath] &&
++    (void)grab_kernelcache(outpath);
++    sync();
++    if ([fm fileExistsAtPath:outpath] &&
 +        kc_file_ok(outpath.fileSystemRepresentation, NULL)) {
 +        SKLog(@"(offs) kernelcache downloaded via grab_kernelcache\n");
 +        fetched = true;
@@ -997,7 +1115,7 @@
 +                int derr = 0;
 +                uint64_t got = kc_stream_download(fwURL, ipsw,
 +                                                  12ull * 1024 * 1024 * 1024,
-+                                                  NULL, &derr);
++                                                  &derr);
 +                SKLog(@"(offs) full-image: %llu bytes (err=%d)\n", got, derr);
 +
 +                if (got > (64ull << 20) &&
