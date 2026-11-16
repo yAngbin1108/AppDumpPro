@@ -1,5 +1,5 @@
 --- /tmp/orig/AppDump/kexploit/offsets.m
-+++ zz/AppDump/kexploit/offsets.m
++++ AppDump/kexploit/offsets.m
 @@ -11,6 +11,8 @@
  #import <xpc/xpc.h>
  #import <UIKit/UIKit.h>
@@ -18,7 +18,7 @@
          [defaults setObject:@(resolvedt1szboot) forKey:offkey("t1sz_boot")];
          [defaults setObject:@(resolvedt1szboot) forKey:@"lara.t1sz_boot"];
      }
-@@ -552,35 +556,607 @@
+@@ -552,35 +556,625 @@
  
  
  // ─────────────────────────────────────────────────────────────────────────────
@@ -245,6 +245,24 @@
 +        if (memcmp(p + i, "PK\x05\x06", 4) == 0) return file_size - n + i;
 +    }
 +    return 0;
++}
++
++static bool kc_u16(NSData *d, uint64_t off, uint16_t *v) {
++    if (!d || off + 2 > d.length) return false;
++    memcpy(v, (const uint8_t *)d.bytes + off, 2);
++    return true;
++}
++
++static bool kc_u32(NSData *d, uint64_t off, uint32_t *v) {
++    if (!d || off + 4 > d.length) return false;
++    memcpy(v, (const uint8_t *)d.bytes + off, 4);
++    return true;
++}
++
++static bool kc_u64(NSData *d, uint64_t off, uint64_t *v) {
++    if (!d || off + 8 > d.length) return false;
++    memcpy(v, (const uint8_t *)d.bytes + off, 8);
++    return true;
 +}
 +
 +// 在中央目录里找条目：exactName 精确命中；否则 needle 子串命中（取第一个）。
@@ -644,7 +662,7 @@
  static NSDictionary *fwgetjson(NSString *urlString) {
      NSURL *url = [NSURL URLWithString:urlString];
      if (!url) return nil;
-@@ -603,7 +1179,6 @@
+@@ -603,7 +1197,6 @@
      return [json isKindOfClass:NSDictionary.class] ? json : nil;
  }
  
@@ -652,7 +670,7 @@
  static NSString *fwurlfrom(NSDictionary *json, NSString *build) {
      for (NSDictionary *fw in json[@"firmwares"]) {
          if (![fw isKindOfClass:NSDictionary.class]) continue;
-@@ -615,19 +1190,6 @@
+@@ -615,19 +1208,6 @@
      return nil;
  }
  
@@ -672,7 +690,7 @@
  static NSString *kc_sysctl_string(const char *name) {
      char buf[128];
      memset(buf, 0, sizeof buf);
-@@ -638,10 +1200,9 @@
+@@ -638,10 +1218,9 @@
      return [NSString stringWithUTF8String:buf];
  }
  
@@ -684,7 +702,7 @@
      NSRange comma = [s rangeOfString:@","];
      if (comma.location == NSNotFound) return false;
  
-@@ -661,10 +1222,9 @@
+@@ -661,10 +1240,9 @@
      return true;
  }
  
@@ -696,7 +714,7 @@
      NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
      if ([s rangeOfCharacterFromSet:[alnum invertedSet]].location != NSNotFound) return false;
      if (![[NSCharacterSet decimalDigitCharacterSet]
-@@ -678,10 +1238,7 @@
+@@ -678,10 +1256,7 @@
      if (s.length) SKLog(@"(offs) hw.machine = %s (unexpected shape)\n", s.UTF8String);
  
      NSString *lib = getModelIdentifier();
@@ -708,7 +726,7 @@
      SKLog(@"(offs) no usable model identifier\n");
      return nil;
  }
-@@ -692,15 +1249,11 @@
+@@ -692,15 +1267,11 @@
      if (s.length) SKLog(@"(offs) kern.osversion = %s (unexpected shape)\n", s.UTF8String);
  
      NSString *lib = getBuild();
@@ -725,7 +743,7 @@
  static NSString *fwrunningurl(BOOL *isOTA) {
      NSString *model = kc_model();
      NSString *build = kc_build();
-@@ -726,39 +1279,12 @@
+@@ -726,39 +1297,12 @@
  }
  
  // ─────────────────────────────────────────────────────────────────────────────
@@ -767,7 +785,7 @@
  static NSString *kc_identity(void) {
      NSString *model = kc_model();
      NSString *build = kc_build();
-@@ -776,13 +1302,10 @@
+@@ -776,13 +1320,10 @@
                                                    error:NULL];
      have = [have stringByTrimmingCharactersInSet:
                  [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -781,7 +799,7 @@
          }
          return false;
      }
-@@ -796,8 +1319,22 @@
+@@ -796,8 +1337,22 @@
      [want writeToFile:meta atomically:YES encoding:NSUTF8StringEncoding error:NULL];
  }
  
@@ -805,7 +823,7 @@
  bool dlkcache(void) {
      NSString *outpath = kcpath();
      if (!outpath) {
-@@ -807,94 +1344,161 @@
+@@ -807,94 +1362,161 @@
  
      NSFileManager *fm = [NSFileManager defaultManager];
  
@@ -1028,7 +1046,7 @@
  cpu_subtype_t get_hw_cpufamily(void) {
      cpu_subtype_t cpuFamily = 0;
 --- /tmp/orig/AppDump/kexploit/utils.m
-+++ zz/AppDump/kexploit/utils.m
++++ AppDump/kexploit/utils.m
 @@ -137,12 +137,16 @@
      }
  
