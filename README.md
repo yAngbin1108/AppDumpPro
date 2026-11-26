@@ -257,12 +257,14 @@ src/AppDump/
 │                            假加密壳与 iOS 17 残段解密、纯熵判据）
 ├── funcs/                   内核缓存获取与解析、保活、越狱检测、设备判定
 ├── kexploit/                darksword、offsets、decrypt、otarange（IPSW Range 下载）、
-│                            kcdowngrade / kcblock、persistence、sbx / vfs / apfs / vnode
+│                            kcdowngrade / kcblock、persistence
 │   ├── TaskRop/             PAC / 线程 / VM / 异常端口原语
-│   └── pe/                  vnode、apfs、沙盒策略内核原语
+│   └── pe/                  vnode、apfs、sbx / vfs 沙盒策略内核原语
 ├── PartyUI/                 界面组件与主题
 └── lib/choma/               内核缓存（Mach-O / IM4P）解析
 ```
+
+> 上面只画 `src/AppDump/` 子树；源码根目录另有 `build.sh` / `ipabuild.sh` / `scripts/` / `.github/workflows/build.yml` / `source.json` 等（AppDumpPro 仓库里对应 `AppDump-source.zip` 与 `patches/`）。
 
 ## 注意事项
 
