@@ -37,6 +37,7 @@ AppDump 是一个装在 iPhone / iPad 上的砸壳工具：**不越狱、不接�
 | IPA 管理（浏览 / 分享 / 多选删除 / 一键清空） | 「App 解密」→ 顶部切到「IPA」 |
 | 应用目录直达（主程序 / Group / 数据容器） | 点应用行 → 操作面板 |
 | 文件管理器（多路径标签、全盘浏览、文件编辑） | 底部「文件」标签（可在设置里隐藏） |
+| 缓存清理（应用 Library/Caches 与 tmp、崩溃日志，可勾选批量清理） | 底部「清理」标签（默认隐藏，可在设置里开启） |
 | 进程管理（查看 / 搜索 / 改内存 / 结束进程） | 「工具」→ 系统 → 进程管理 |
 | 修复写权限（自动守护 + 手动 chown） | 「工具」→ 系统 → 修复写权限 |
 | 应用降级（拉取并安装历史版本） | 「工具」→ 系统 → 应用降级 |
@@ -149,6 +150,19 @@ AppDump 是一个装在 iPhone / iPad 上的砸壳工具：**不越狱、不接�
 - **应用列表的显示方式**（UUID / Bundle ID / 应用名）与**递归搜索**开关都在设置里。
 - 新建 / 重命名 / 粘贴 / 删除这类写操作需要「沙盒」通道就绪；遇到权限错误会先自动修一轮写权限再重试，仍失败会提示去「工具 → 修复写权限」。
 
+### 清理
+
+底部「清理」标签，**默认不显示**，需要在 设置 → 清理 → 在标签页中显示清理 打开（与文件管理器的开关方式一致）。第一次进入会先扫描一遍全部应用容器，所以需要先在内核页「初始化系统」，否则读不到容器、列表会是空的。
+
+- **概览**：顶部是「可清理」「已选」「累计释放」三个数字，下面是清理按钮，选中应用后才能点。
+- **崩溃日志**：显示 `CrashReporter` 下诊断日志的数量与体积，可以一键清掉（只删 `.ips` / `.crash` / `.panic` / `.log`，符号链接与目录外的文件一律拒绝）。
+- **应用列表**：按可清理体积排序（工具栏可切换大小顺序），支持搜索、全选 / 取消全选。每行显示应用图标、名称、bundle id 与可清理大小；右侧圆圈是勾选状态。
+- 只有 **Library/Caches** 与 **tmp** 两个可再生成目录会被清理，应用数据本身不动。带锁图标的行是识别不出 bundle id 的残留容器，只显示大小，不能勾选。
+- 清理前会二次确认；确认框只是确认范围，真正的执行还要过一遍内部的三阶段校验，界面无法跳过。落在应用目录之外的路径、受保护的系统路径，以及被广告锁标记（`.erosion_adlock`）保护的子目录都会被跳过。
+- 清理过程中底部会显示逐应用的进度（已处理几个、已释放多少）。正在被占用的缓存文件会记入「未完成」，不影响其它应用继续清理。
+
+> 清理只碰缓存，不会让应用丢数据；如果某个应用清理后出现异常，重新打开它让系统重建缓存即可。
+
 ### 设置与日志
 
 设置里可以调的东西：
@@ -162,6 +176,7 @@ AppDump 是一个装在 iPhone / iPad 上的砸壳工具：**不越狱、不接�
 | 禁用日志分隔线 | 日志更紧凑 |
 | 日志显示方式 | 标签页 / 工具栏 / 内核页内嵌 |
 | 文件管理器 | 显示模式、递归搜索、是否出现在标签页 |
+| 清理 | 是否在标签页中显示清理（默认关闭） |
 
 日志可以整段复制，也可以逐条点按复制；「清空」只清界面。
 
@@ -230,6 +245,9 @@ AppDump 站在很多开源项目与人身上，特此致谢：
 | **[wh1te4ever/darksword-kexploit-fun](https://github.com/wh1te4ever/darksword-kexploit-fun)** | 内核漏洞利用实现 |
 | **[nssxhtq4qs-blip/blade](https://github.com/nssxhtq4qs-blip/blade)** | 进程管理、写权限修复思路、应用目录浏览交互 |
 | **[arandomdev/ChOma](https://github.com/arandomdev/ChOma)** | 内核缓存解析 |
+| **[hseons/WQManager](https://github.com/hseons/WQManager)** | 清理器安全策略、三阶段确认闸门、测量预算制与增量尺寸缓存设计 |
+| **[Kianuni/Erosion-CN](https://github.com/Kianuni/Erosion-CN)** | 累计释放历史与受保护应用名单的参考 |
+| **[jailbreakdotparty/Erosion](https://github.com/jailbreakdotparty/Erosion)** | 广告锁目录标记（`.erosion_adlock`）来源 |
 | **roooot、wh1te4ever、Duy Tran、AppInstalleriOS、jailbreak.party、lunginspector、Jurre、neon、Skadz、hxhlb、leminlimez** | 代码、修复、界面与测试上的帮助（应用内「设置 → 致谢」逐位列出） |
 
 以及所有提交 issue、帮忙测试与反馈的用户。
@@ -248,6 +266,9 @@ FairPlay 解密部分按其原始 **GPL-2.0-or-later** 许可证分发，与 AGP
 - [darksword-kexploit-fun](https://github.com/wh1te4ever/darksword-kexploit-fun)
 - [blade](https://github.com/nssxhtq4qs-blip/blade)
 - [ChOma](https://github.com/arandomdev/ChOma)
+- [WQManager](https://github.com/hseons/WQManager)
+- [Erosion-CN](https://github.com/Kianuni/Erosion-CN)
+- [Erosion](https://github.com/jailbreakdotparty/Erosion)
 
 ---
 
