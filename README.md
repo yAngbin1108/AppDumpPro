@@ -1,4 +1,4 @@
-<div align="center">
+.<div align="center">
   <img src="AppDump.jpeg" width="150" alt="AppDump Logo">
 
 # AppDump
@@ -256,7 +256,6 @@ AppDump 站在很多开源项目与人身上，特此致谢：
 
 本项目遵循 **AGPL-3.0** 协议（[许可证全文](https://github.com/rooootdev/lara/blob/main/LICENSE)）。
 
-FairPlay 解密部分按其原始 **GPL-2.0-or-later** 许可证分发，与 AGPL-3.0 兼容；对应源码内保留原始版权声明。
 
 ## 相关链接
 - [本仓库 Releases / Actions](https://github.com/yAngbin1108/AppDumpPro/actions)
